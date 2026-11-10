@@ -10,6 +10,7 @@ Static data warehouse, `dbt`, and Snowflake Semantic View graph slicer: bounded 
 - **Multi-Model A/B Benchmark Results (`ade-bench` & `semantic-slice`)**: [`docs/multi_model_benchmark_results_2026.md`](docs/multi_model_benchmark_results_2026.md)
 - **Codex Astra (`gpt-6-astra`) Testing & Benchmark Plan (MySQL $\rightarrow$ dbt $\rightarrow$ Snowflake Semantic Views $\rightarrow$ Cortex)**: [`docs/codex_astra_mysql_dbt_snowflake_cortex_test_plan.md`](docs/codex_astra_mysql_dbt_snowflake_cortex_test_plan.md)
 - **Codex Astra (`gpt-6-astra`) Architectural Overview, Adversarial Audit & Strategic Roadmap**: [`docs/codex_astra_overview_strategic_next_steps.md`](docs/codex_astra_overview_strategic_next_steps.md)
+- **arXiv Literature Synthesis (2024–2026): Schema Graphs, Semantic Layers, Column Lineage & SQL Equivalence**: [`docs/arxiv_literature_synthesis_2026.md`](docs/arxiv_literature_synthesis_2026.md)
 
 ## Multi-Model A/B Benchmark Summary
 
