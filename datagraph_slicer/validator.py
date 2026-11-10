@@ -33,13 +33,56 @@ def _xml_attr(val: str) -> str:
     return saxutils.quoteattr(str(val))
 
 
+def _strip_sql_comments(sql_text: str) -> str:
+    """Remove block /* ... */ and line -- ... comments outside single-quoted literals."""
+    no_block = re.sub(r"/\*[\s\S]*?\*/", " ", sql_text)
+    return re.sub(r"--[^\n]*", " ", no_block)
+
+
+def _normalize_predicate_ast(pred_text: str) -> str:
+    """Canonicalize a SQL predicate via SQLGlot AST (unifying != and <>, stripping table qualifiers, lowercasing)."""
+    cleaned = _strip_sql_comments(pred_text).strip()
+    if not cleaned:
+        return ""
+    try:
+        ast = sqlglot.parse_one(cleaned, read="snowflake")
+        for col in ast.find_all(exp.Column):
+            col.set("table", None)
+        return " ".join(ast.sql(dialect="snowflake").lower().split())
+    except Exception:
+        norm = re.sub(r"!=", "<>", cleaned)
+        norm = re.sub(r"\b[a-zA-Z0-9_]+\.", "", norm)
+        return " ".join(norm.lower().split())
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys (SV_YAML_DUPLICATE_KEY)."""
+
+
+def _construct_unique_mapping(loader: yaml.Loader, node: yaml.nodes.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"Duplicate YAML mapping key '{key}'")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
 def _has_illegal_top_level_where(raw_sql: str) -> bool:
     """Detect an illegal trailing top-level WHERE clause in CREATE SEMANTIC VIEW (outside parenthesized blocks)."""
+    uncommented = _strip_sql_comments(raw_sql)
     depth = 0
     in_quote = False
     top_level_chars: list[str] = []
-    for i, ch in enumerate(raw_sql):
-        if ch == "'" and (i == 0 or raw_sql[i - 1] != "\\"):
+    for i, ch in enumerate(uncommented):
+        if ch == "'" and (i == 0 or uncommented[i - 1] != "\\"):
             in_quote = not in_quote
         elif not in_quote:
             if ch == "(":
@@ -49,8 +92,6 @@ def _has_illegal_top_level_where(raw_sql: str) -> bool:
             elif depth == 0:
                 top_level_chars.append(ch)
     top_level_sql = "".join(top_level_chars)
-    # Remove single-line comments
-    top_level_sql = re.sub(r"--[^\n]*", "", top_level_sql)
     return bool(re.search(r"\bWHERE\b", top_level_sql, re.IGNORECASE))
 
 
@@ -103,7 +144,15 @@ def validate_semantic_view_ddl(
     meta = v_node.metadata
     table_aliases: dict[str, dict[str, Any]] = meta.get("table_aliases", {})
     relationships: list[dict[str, Any]] = meta.get("relationships", [])
+    invalid_relationships: list[str] = meta.get("invalid_relationships", [])
     facts_list: list[dict[str, str]] = meta.get("facts", [])
+
+    for bad_rel in invalid_relationships:
+        _add_diag(
+            "SV_INVALID_RELATIONSHIP_SYNTAX",
+            "error",
+            f"Malformed RELATIONSHIPS entry '{bad_rel}'; expected '<rel_name> AS <child_alias> (<fk_cols>) REFERENCES <parent_alias> (<pk_cols>)'.",
+        )
 
     if not table_aliases:
         _add_diag(
@@ -352,19 +401,26 @@ def validate_semantic_view_ddl(
                 effective_predicates.extend(m.filters)
 
     if effective_predicates:
-        combined_mart_filters = " ".join(
-            f for flist in alias_to_model_filters.values() for f in flist
-        ).lower()
-        # Strip any illegal top-level WHERE before checking whether the Semantic View legitimately preserves predicates inside FACTS/METRICS
-        sv_without_top_where = re.sub(r"\)\s*WHERE\b[\s\S]*$", ")", raw_sql, flags=re.IGNORECASE).lower()
+        norm_mart_filters = " ".join(
+            _normalize_predicate_ast(f)
+            for flist in alias_to_model_filters.values()
+            for f in flist
+        )
+        # Strip comments and any illegal top-level WHERE before checking whether the Semantic View legitimately preserves predicates inside FACTS/METRICS
+        uncommented_sv = _strip_sql_comments(raw_sql)
+        sv_without_top_where = re.sub(r"\)\s*WHERE\b[\s\S]*$", ")", uncommented_sv, flags=re.IGNORECASE)
+        norm_sv_exprs = " ".join(
+            _normalize_predicate_ast(f_item["expr"]) for f_item in facts_list
+        ) + " " + " ".join(
+            _normalize_predicate_ast(cn.formula) for cn in child_nodes if cn.kind in {"measure", "dimension"}
+        ) + " " + re.sub(r"!=", "<>", re.sub(r"\b[a-zA-Z0-9_]+\.", "", " ".join(sv_without_top_where.lower().split())))
+
         for req_pred in effective_predicates:
-            req_low = req_pred.lower()
-            # Also check individual conjuncts split by AND
-            conjuncts = [c.strip() for c in re.split(r"\bAND\b", req_low, flags=re.IGNORECASE) if c.strip()]
+            cleaned_req = _strip_sql_comments(req_pred)
+            conjuncts = [c.strip() for c in re.split(r"\bAND\b", cleaned_req, flags=re.IGNORECASE) if c.strip()]
             for conj in conjuncts:
-                # Normalize table alias prefix (e.g., a.is_test_account -> is_test_account)
-                norm_conj = re.sub(r"\b[a-z0-9_]+\.", "", conj).strip()
-                if norm_conj and norm_conj not in combined_mart_filters and norm_conj not in sv_without_top_where:
+                norm_conj = _normalize_predicate_ast(conj)
+                if norm_conj and norm_conj not in norm_mart_filters and norm_conj not in norm_sv_exprs:
                     _add_diag(
                         "SV_DROPPED_ELIGIBILITY_FILTER",
                         "error",
@@ -408,59 +464,111 @@ def validate_cortex_yaml(
         )
 
     try:
-        doc = yaml.safe_load(raw_yaml) or {}
+        doc = yaml.load(raw_yaml, Loader=_UniqueKeyLoader)
+    except ValueError as exc:
+        if "Duplicate YAML mapping key" in str(exc):
+            _add_diag("SV_YAML_DUPLICATE_KEY", "error", str(exc))
+        else:
+            _add_diag("SV_YAML_SYNTAX_ERROR", "error", f"Invalid YAML syntax: {exc}")
+        return {"valid": False, "diagnostics": diagnostics, "issues": diagnostics}
     except Exception as exc:
         _add_diag("SV_YAML_SYNTAX_ERROR", "error", f"Invalid YAML syntax: {exc}")
         return {"valid": False, "diagnostics": diagnostics, "issues": diagnostics}
 
     if not isinstance(doc, dict):
-        _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Root of Cortex YAML must be a mapping.")
+        _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Root of Cortex YAML must be a non-empty mapping.")
         return {"valid": False, "diagnostics": diagnostics, "issues": diagnostics}
 
+    tables_list = doc.get("tables")
+    if not isinstance(tables_list, list) or not tables_list:
+        _add_diag(
+            "SV_YAML_SCHEMA_ERROR",
+            "error",
+            "Cortex YAML must declare a non-empty 'tables' list.",
+        )
+
     # Scan sample_values, verified_queries, and column grounding against store
-    for tbl in doc.get("tables") or []:
+    for tbl in tables_list or []:
         if not isinstance(tbl, dict):
+            _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Each entry in 'tables' must be a mapping.")
             continue
         base_tbl = tbl.get("base_table") or {}
-        phys_table = str(base_tbl.get("table") or tbl.get("name") or "")
+        phys_table = str(base_tbl.get("table") or tbl.get("name") or "").strip()
+        if not phys_table:
+            _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Table entry in Cortex YAML is missing 'name' or 'base_table.table'.")
+            continue
+
         store_cols: set[str] = set()
-        if phys_table:
-            m_rows = store.rows(
-                "SELECT * FROM nodes WHERE kind IN ('model', 'source') AND LOWER(name) = LOWER(?)",
-                (phys_table,),
+        m_rows = store.rows(
+            "SELECT * FROM nodes WHERE kind IN ('model', 'source') AND LOWER(name) = LOWER(?)",
+            (phys_table,),
+        )
+        if not m_rows:
+            _add_diag(
+                "SV_CORTEX_UNKNOWN_TABLE",
+                "error",
+                f"Cortex YAML table '{phys_table}' does not exist in the indexed warehouse.",
             )
+        else:
             for mr in m_rows:
                 m_node = store._row_to_node(mr)
                 for dc in m_node.metadata.get("ddl_columns", []):
                     store_cols.add(str(dc["name"]).lower())
                 c_rows = store.rows(
-                    "SELECT name FROM nodes WHERE kind = 'column' AND file_path = ?",
-                    (m_node.file_path,),
+                    "SELECT name FROM nodes WHERE kind = 'column' AND LOWER(file_path) = LOWER(?) AND LOWER(qualified_name) LIKE LOWER(?)",
+                    (m_node.file_path, f"{m_node.name}.%"),
                 )
+                if not c_rows:
+                    c_rows = store.rows(
+                        "SELECT name FROM nodes WHERE kind = 'column' AND file_path = ?",
+                        (m_node.file_path,),
+                    )
                 for cr in c_rows:
                     store_cols.add(str(cr["name"]).lower())
+
+        logical_names: set[str] = set()
+        for section in ("dimensions", "time_dimensions", "measures", "metrics", "facts"):
+            for col_item in tbl.get(section) or []:
+                if isinstance(col_item, dict) and col_item.get("name"):
+                    logical_names.add(str(col_item["name"]).lower())
 
         for section in ("dimensions", "time_dimensions", "measures", "metrics", "facts"):
             for col_item in tbl.get(section) or []:
                 if not isinstance(col_item, dict):
                     continue
                 c_name = str(col_item.get("name", ""))
-                c_expr = str(col_item.get("expr") or c_name)
-                if store_cols and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c_expr.strip()):
-                    if c_expr.strip().lower() not in store_cols:
-                        _add_diag(
-                            "SV_CORTEX_UNKNOWN_COLUMN",
-                            "error",
-                            f"Cortex YAML {section} '{c_name}' references column '{c_expr}' which does not exist on table '{phys_table}'.",
-                        )
-                is_pii, pii_tag = is_pii_column_name(c_name)
+                c_expr = str(col_item.get("expr") or c_name).strip()
+                if store_cols and c_expr:
+                    valid_refs = store_cols | logical_names
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c_expr):
+                        if c_expr.lower() not in valid_refs:
+                            _add_diag(
+                                "SV_CORTEX_UNKNOWN_COLUMN",
+                                "error",
+                                f"Cortex YAML {section} '{c_name}' references column '{c_expr}' which does not exist on table '{phys_table}'.",
+                            )
+                    else:
+                        try:
+                            expr_ast = sqlglot.parse_one(c_expr, read="snowflake")
+                            for ref_col in expr_ast.find_all(exp.Column):
+                                rc_name = ref_col.name.lower()
+                                if rc_name and rc_name not in valid_refs:
+                                    _add_diag(
+                                        "SV_CORTEX_UNKNOWN_COLUMN",
+                                        "error",
+                                        f"Cortex YAML {section} '{c_name}' expression '{c_expr}' references unknown column '{ref_col.name}' on table '{phys_table}'.",
+                                    )
+                        except Exception:
+                            pass
+
+                is_pii, _ = is_pii_column_name(c_name)
                 for sv in col_item.get("sample_values") or []:
                     sv_str = str(sv)
                     if _EMAIL_LITERAL_RE.search(sv_str) or _SSN_LITERAL_RE.search(sv_str) or is_pii:
                         _add_diag(
                             "SV_METADATA_PII_LEAK",
                             "error",
-                            f"PII leak in sample_values for '{c_name}' ('{sv_str}'): Snowflake masking policies do not mask YAML sample_values metadata.",
+                            f"PII leak in sample_values for '{c_name}' ('<REDACTED_PII>'): Snowflake masking policies do not mask YAML sample_values metadata.",
                         )
 
     for vq in doc.get("verified_queries") or []:
@@ -471,7 +579,7 @@ def validate_cortex_yaml(
             _add_diag(
                 "SV_METADATA_PII_LEAK",
                 "error",
-                f"PII literal found in verified_queries SQL for '{vq.get('name') or vq.get('question')}'.",
+                f"PII literal ('<REDACTED_PII>') found in verified_queries SQL for '{vq.get('name') or vq.get('question')}'.",
             )
 
     errors = [d for d in diagnostics if d["severity"] == "error"]
@@ -491,10 +599,8 @@ def build_migration_slice(
 ) -> dict[str, Any]:
     """Build a bounded <migration_slice> containing physical tables, PKs, cycle-free FK relationships, legacy view filters, and metric formulas."""
     model_rows = store.rows("SELECT * FROM nodes WHERE kind = 'model' ORDER BY name")
-    models = [store._row_to_node(r) for r in model_rows]
-    if target_tables:
-        wanted = {t.lower() for t in target_tables}
-        models = [m for m in models if m.name.lower() in wanted or m.qualified_name.lower() in wanted]
+    all_models = [store._row_to_node(r) for r in model_rows]
+    wanted = {t.lower() for t in target_tables} if target_tables else set()
 
     physical_tables: list[dict[str, Any]] = []
     legacy_views: list[dict[str, Any]] = []
@@ -502,9 +608,20 @@ def build_migration_slice(
     used_aliases: set[str] = set()
     table_to_alias: dict[str, str] = {}
 
-    for m in models:
-        is_legacy_view = "view" in m.file_path.lower() or m.name.lower().startswith(("v_", "vw_", "rpt_"))
-        if is_legacy_view and not m.metadata.get("ddl_table"):
+    for m in all_models:
+        is_legacy_view = (
+            "view" in m.file_path.lower() or m.name.lower().startswith(("v_", "vw_", "rpt_"))
+        ) and not m.metadata.get("ddl_table")
+        if is_legacy_view:
+            if wanted:
+                # Include legacy view if explicitly requested OR if it references any of the target tables
+                sql_low = m.sql_text.lower()
+                if (
+                    m.name.lower() not in wanted
+                    and m.qualified_name.lower() not in wanted
+                    and not any(w.split(".")[-1] in sql_low for w in wanted)
+                ):
+                    continue
             col_rows = store.rows(
                 "SELECT name, formula FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
                 (m.file_path,),
@@ -524,6 +641,9 @@ def build_migration_slice(
             )
             continue
 
+        if wanted and m.name.lower() not in wanted and m.qualified_name.lower() not in wanted:
+            continue
+
         # Generate clean unambiguous alias
         base_alias = "".join(part[0] for part in m.name.lower().split("_") if part) or m.name[:3].lower()
         if len(base_alias) < 2:
@@ -535,6 +655,7 @@ def build_migration_slice(
             idx += 1
         used_aliases.add(alias)
         table_to_alias[m.name.lower()] = alias
+        table_to_alias[m.qualified_name.lower()] = alias
 
         col_rows = store.rows(
             "SELECT name, formula, data_type, pii_tag FROM nodes WHERE kind = 'column' AND file_path = ? AND LOWER(qualified_name) LIKE LOWER(?) ORDER BY rowid",
@@ -566,7 +687,19 @@ def build_migration_slice(
             }
         )
 
-    # Extract cycle-free child(FK) -> parent(PK) relationships
+    # Extract cycle-free child(FK) -> parent(PK) relationships (blocking 1-hop self-refs and 2+ hop cycles)
+    rel_adj: dict[str, set[str]] = {pt["alias"]: set() for pt in physical_tables}
+
+    def _can_reach(src_a: str, dst_a: str, seen: set[str] | None = None) -> bool:
+        visited_a = seen or set()
+        if src_a == dst_a:
+            return True
+        visited_a.add(src_a)
+        for nxt_a in rel_adj.get(src_a, set()):
+            if nxt_a not in visited_a and _can_reach(nxt_a, dst_a, visited_a):
+                return True
+        return False
+
     for pt in physical_tables:
         c_alias = pt["alias"]
         for fk in pt.get("foreign_keys", []):
@@ -574,11 +707,15 @@ def build_migration_slice(
                 continue
             p_tbl = str(fk.get("parent_table", "")).lower()
             p_alias = table_to_alias.get(p_tbl)
-            if not p_alias:
+            if not p_alias or p_alias == c_alias:
                 continue
+            # If p_alias can already reach c_alias, adding c_alias -> p_alias would create a cycle
+            if _can_reach(p_alias, c_alias):
+                continue
+            rel_adj.setdefault(c_alias, set()).add(p_alias)
             fk_cols = fk.get("fk_columns", [])
             pk_cols = fk.get("pk_columns", [])
-            rel_name = f"{pt['name'].lower()}_to_{p_tbl}"
+            rel_name = f"{pt['name'].lower()}_to_{p_tbl.split('.')[-1]}"
             relationships.append(
                 {
                     "name": rel_name,

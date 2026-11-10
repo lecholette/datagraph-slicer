@@ -59,15 +59,51 @@ def _model_dependency_graph(store: DataGraphStore) -> dict[str, set[str]]:
     }
     for e in store.rows("SELECT source_id, target_id FROM edges WHERE kind = 'DEPENDS_ON'"):
         src, tgt = str(e["source_id"]), str(e["target_id"])
-        if src in graph and tgt in graph and src != tgt:
+        if src in graph and tgt in graph:
             graph[tgt].add(src)
     return graph
 
 
-def _classify_formula_drift(base_formula: str, head_formula: str) -> tuple[str, str]:
+def _upstream_column_signature(store: DataGraphStore, nodes: dict[str, Any], measure_id: str) -> dict[str, str]:
+    """Return a mapping of upstream column node_id -> normalized formula reachable from measure_id."""
+    adj: dict[str, set[str]] = {}
+    for e in store.rows(
+        "SELECT source_id, target_id FROM edges WHERE kind IN ('AGGREGATES_COLUMN', 'PROJECTS_COLUMN')"
+    ):
+        src, tgt = str(e["source_id"]), str(e["target_id"])
+        adj.setdefault(tgt, set()).add(src)
+
+    sig: dict[str, str] = {}
+    queue = list(adj.get(measure_id, set()))
+    visited: set[str] = set()
+    while queue:
+        cid = queue.pop(0)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        cnode = nodes.get(cid)
+        if cnode is not None and cnode.kind == "column":
+            sig[cid] = normalize_sql_expr_alias_independent(cnode.formula or cnode.name)
+        for up_cid in sorted(adj.get(cid, set())):
+            if up_cid not in visited:
+                queue.append(up_cid)
+    return sig
+
+
+def _classify_formula_drift(
+    base_formula: str,
+    head_formula: str,
+    *,
+    base_alias_map: dict[str, str] | None = None,
+    head_alias_map: dict[str, str] | None = None,
+) -> tuple[str, str]:
     """Return (sub_kind, severity) for a metric formula change."""
-    b_norm = normalize_sql_expr_alias_independent(base_formula)
-    h_norm = normalize_sql_expr_alias_independent(head_formula)
+    b_norm = normalize_sql_expr_alias_independent(base_formula, alias_map=base_alias_map)
+    h_norm = normalize_sql_expr_alias_independent(head_formula, alias_map=head_alias_map)
+    b_unqual = normalize_sql_expr_alias_independent(base_formula)
+    h_unqual = normalize_sql_expr_alias_independent(head_formula)
+    if b_unqual == h_unqual and b_norm != h_norm:
+        return "source_table_changed", "breaking"
     if ("nullif" in b_norm.lower() or "div0" in b_norm.lower()) and (
         "nullif" not in h_norm.lower() and "div0" not in h_norm.lower()
     ):
@@ -123,10 +159,17 @@ def compute_data_delta(
                     }
                 )
                 continue
-            b_norm = normalize_sql_expr_alias_independent(b_node.formula)
-            h_norm = normalize_sql_expr_alias_independent(h_node.formula)
+            b_alias_map = b_node.metadata.get("alias_map")
+            h_alias_map = h_node.metadata.get("alias_map")
+            b_norm = normalize_sql_expr_alias_independent(b_node.formula, alias_map=b_alias_map)
+            h_norm = normalize_sql_expr_alias_independent(h_node.formula, alias_map=h_alias_map)
             if b_norm != h_norm:
-                sub_kind, sev = _classify_formula_drift(b_node.formula, h_node.formula)
+                sub_kind, sev = _classify_formula_drift(
+                    b_node.formula,
+                    h_node.formula,
+                    base_alias_map=b_alias_map,
+                    head_alias_map=h_alias_map,
+                )
                 metric_drift.append(
                     {
                         "kind": sub_kind,
@@ -137,17 +180,36 @@ def compute_data_delta(
                         "file": h_node.file_path,
                     }
                 )
-            elif b_node.critical_invariant != h_node.critical_invariant:
-                metric_drift.append(
-                    {
-                        "kind": "invariant_changed",
-                        "severity": "review",
-                        "metric": h_node.qualified_name,
-                        "base_invariant": b_node.critical_invariant,
-                        "head_invariant": h_node.critical_invariant,
-                        "file": h_node.file_path,
-                    }
-                )
+            else:
+                b_up_sig = _upstream_column_signature(base_store, base_nodes, nid)
+                h_up_sig = _upstream_column_signature(head_store, head_nodes, nid)
+                changed_up_cols = [
+                    cid for cid in sorted(set(b_up_sig) & set(h_up_sig)) if b_up_sig[cid] != h_up_sig[cid]
+                ]
+                if changed_up_cols:
+                    cid0 = changed_up_cols[0]
+                    metric_drift.append(
+                        {
+                            "kind": "upstream_formula_changed",
+                            "severity": "breaking",
+                            "metric": h_node.qualified_name,
+                            "upstream_column": cid0,
+                            "base_formula": b_up_sig[cid0],
+                            "head_formula": h_up_sig[cid0],
+                            "file": h_node.file_path,
+                        }
+                    )
+                elif b_node.critical_invariant != h_node.critical_invariant:
+                    metric_drift.append(
+                        {
+                            "kind": "invariant_changed",
+                            "severity": "review",
+                            "metric": h_node.qualified_name,
+                            "base_invariant": b_node.critical_invariant,
+                            "head_invariant": h_node.critical_invariant,
+                            "file": h_node.file_path,
+                        }
+                    )
 
         # 2. Grain changes & dropped filters (alias-independent conjunct comparison)
         for nid, b_node in sorted(base_nodes.items()):

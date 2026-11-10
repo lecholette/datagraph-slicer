@@ -89,6 +89,7 @@ class DataGraphStore:
     def __init__(self, db_path: str | Path, read_only: bool = False):
         self.db_path = Path(db_path)
         self.read_only = read_only
+        self._snapshot_conns: list[sqlite3.Connection] = []
         if read_only:
             if not self.db_path.is_file():
                 raise DataGraphError(f"database does not exist: {self.db_path}")
@@ -102,6 +103,10 @@ class DataGraphStore:
             self._init_schema()
 
     def close(self) -> None:
+        while self._snapshot_conns:
+            conn = self._snapshot_conns.pop()
+            with contextlib.suppress(Exception):
+                conn.close()
         self.db.close()
 
     def __enter__(self) -> "DataGraphStore":
@@ -111,6 +116,7 @@ class DataGraphStore:
         self.close()
 
     def _init_schema(self) -> None:
+        self.db.execute("PRAGMA journal_mode=WAL")
         with self.db:
             self.db.executescript(
                 """
@@ -182,7 +188,8 @@ class DataGraphStore:
             )
 
     def rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-        return list(self.db.execute(sql, params).fetchall())
+        active_db = self._snapshot_conns[-1] if self._snapshot_conns else self.db
+        return list(active_db.execute(sql, params).fetchall())
 
     def sync(self, workspace_root: str | Path, *, revision: str | None = None) -> dict[str, Any]:
         t0 = monotonic()
@@ -372,7 +379,25 @@ class DataGraphStore:
     def read_snapshot(self, *, check_freshness: bool = False):
         if check_freshness:
             self.verify_freshness()
-        yield self
+        snap_conn: sqlite3.Connection | None = None
+        if self.db_path.is_file():
+            uri = f"file:{self.db_path.resolve()}?mode=ro"
+            snap_conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+            snap_conn.row_factory = sqlite3.Row
+            snap_conn.execute("BEGIN DEFERRED")
+            # Execute a dummy read against meta to pin the SQLite WAL snapshot at entry time
+            snap_conn.execute("SELECT COUNT(*) FROM meta").fetchall()
+            self._snapshot_conns.append(snap_conn)
+        try:
+            yield self
+        finally:
+            if snap_conn is not None:
+                if self._snapshot_conns and self._snapshot_conns[-1] is snap_conn:
+                    self._snapshot_conns.pop()
+                with contextlib.suppress(Exception):
+                    snap_conn.execute("ROLLBACK")
+                with contextlib.suppress(Exception):
+                    snap_conn.close()
 
     def verify_freshness(self) -> None:
         meta_rows = {r["key"]: r["value"] for r in self.rows("SELECT key, value FROM meta")}
@@ -384,16 +409,25 @@ class DataGraphStore:
         root = Path(root_str)
         if not root.is_dir():
             return
-        for row in self.rows("SELECT path, sha256 FROM files"):
-            fpath = root / str(row["path"])
-            if not fpath.is_file():
+        indexed_files = {
+            str(row["path"]): str(row["sha256"])
+            for row in self.rows("SELECT path, sha256 FROM files")
+        }
+        current_blobs = _scan_workspace_blobs(root)
+        for rel, sha in indexed_files.items():
+            if rel not in current_blobs:
                 raise StaleSnapshotError(
-                    f"indexed file removed since sync: {row['path']} (re-run 'datagraph-slicer sync' or pass '--snapshot')"
+                    f"indexed file removed since sync: {rel} (re-run 'datagraph-slicer sync' or pass '--snapshot')"
                 )
-            curr_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
-            if curr_sha != str(row["sha256"]):
+            curr_sha = hashlib.sha256(current_blobs[rel]).hexdigest()
+            if curr_sha != sha:
                 raise StaleSnapshotError(
-                    f"indexed file modified since sync: {row['path']} (re-run 'datagraph-slicer sync' or pass '--snapshot')"
+                    f"indexed file modified since sync: {rel} (re-run 'datagraph-slicer sync' or pass '--snapshot')"
+                )
+        for rel in sorted(current_blobs):
+            if rel not in indexed_files:
+                raise StaleSnapshotError(
+                    f"new workspace file added since sync: {rel} (re-run 'datagraph-slicer sync' or pass '--snapshot')"
                 )
 
     def get_node(self, node_id: str) -> DataNode | None:

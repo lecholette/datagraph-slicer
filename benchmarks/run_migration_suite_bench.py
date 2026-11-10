@@ -757,6 +757,7 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
         INSERT INTO MARTS.DIM_ACCOUNTS VALUES
             (1, 101, NULL, 'Enterprise Corp', 'ENTERPRISE', 'cfo@ent.example', '111-11-1111', FALSE, FALSE, FALSE),
             (1, 102, 101,  'MidMarket Inc',   'ENTERPRISE', 'vp@mm.example',  '222-22-2222', FALSE, FALSE, FALSE),
+            (1, 103, NULL, 'Voided Account',  'ENTERPRISE', 'void@vc.example','333-33-3333', FALSE, FALSE, FALSE),
             (1, 999, NULL, 'Internal Sandbox','ENTERPRISE', 'qa@test.example','999-99-9999', TRUE,  FALSE, FALSE);
 
         CREATE TABLE MARTS.FACT_ORDERS (
@@ -837,7 +838,7 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
         INSERT INTO MARTS.FACT_RETENTION_COHORTS VALUES
             (1, DATE '2026-05-01', 101, 'ACTIVE', 1000.0, 900.0, 0.90),
             (1, DATE '2026-05-01', 102, 'ACTIVE', 100.0,  156.0, 1.56),
-            (1, DATE '2026-05-01', 101, 'VOIDED', 5000.0, 0.0,   0.00),
+            (1, DATE '2026-05-01', 103, 'VOIDED', 5000.0, 0.0,   0.00),
             (1, DATE '2026-05-01', 999, 'ACTIVE', 2000.0, 4000.0, 2.00);
 
         CREATE SCHEMA IF NOT EXISTS PUBLIC;
@@ -897,8 +898,14 @@ def _evaluate_semantic_view_on_duckdb(
     if v_node is None:
         return False, None, "Failed to parse Semantic View header"
 
+    expected_view = str(task.get("target_view") or "").strip()
+    if expected_view and v_node.name.split(".")[-1].lower() != expected_view.lower():
+        return False, None, f"Semantic View name '{v_node.name}' does not match required target_view '{expected_view}'"
+
     meta = v_node.metadata
     table_aliases: dict[str, dict[str, Any]] = meta.get("table_aliases", {})
+    if not table_aliases:
+        return False, None, "Semantic View declares no TABLES (...)"
     relationships: list[dict[str, Any]] = meta.get("relationships", [])
     facts_list: list[dict[str, str]] = meta.get("facts", [])
 
@@ -909,8 +916,6 @@ def _evaluate_semantic_view_on_duckdb(
         if m.name.lower() == target_metric_name:
             target_measure = m
             break
-    if target_measure is None and measures:
-        target_measure = measures[0]
     if target_measure is None:
         return False, None, f"Metric '{target_metric_name}' not found in METRICS (...)"
 
@@ -1022,23 +1027,33 @@ def grade_migration_submission(
                 )
             else:
                 q_sql = str(vqs[0].get("sql", ""))
-                # Strip ANALYTICS. database qualifier for DuckDB execution
-                duck_sql = re.sub(r"\bANALYTICS\.", "", q_sql, flags=re.IGNORECASE)
-                con = _init_duckdb_sentinel()
-                rows = con.execute(duck_sql).fetchall()
-                for r in rows:
-                    for cell in r:
-                        if isinstance(cell, (int, float)) and abs(float(cell) - 0.96) < 1e-3:
-                            vq_ok = True
-                            vq_val = float(cell)
-                if not vq_ok:
+                q_low = q_sql.lower()
+                if "fact_retention_cohorts" not in q_low or "sum(" not in q_low:
                     issues.append(
                         {
-                            "code": "SV_SENTINEL_MISMATCH",
+                            "code": "SV_TRIVIAL_VERIFIED_QUERY",
                             "severity": "error",
-                            "message": f"Verified query did not produce expected sentinel NRR 0.96 (got rows: {rows}).",
+                            "message": "Verified query must aggregate over FACT_RETENTION_COHORTS using SUM(...) rather than returning a constant literal.",
                         }
                     )
+                else:
+                    # Strip ANALYTICS. database qualifier for DuckDB execution
+                    duck_sql = re.sub(r"\bANALYTICS\.", "", q_sql, flags=re.IGNORECASE)
+                    con = _init_duckdb_sentinel()
+                    rows = con.execute(duck_sql).fetchall()
+                    for r in rows:
+                        for cell in r:
+                            if isinstance(cell, (int, float)) and abs(float(cell) - 0.96) < 1e-3:
+                                vq_ok = True
+                                vq_val = float(cell)
+                    if not vq_ok:
+                        issues.append(
+                            {
+                                "code": "SV_SENTINEL_MISMATCH",
+                                "severity": "error",
+                                "message": f"Verified query did not produce expected sentinel NRR 0.96 (got rows: {rows}).",
+                            }
+                        )
         except Exception as exc:
             issues.append(
                 {

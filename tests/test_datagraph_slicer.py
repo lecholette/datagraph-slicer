@@ -344,50 +344,14 @@ def test_delta_alias_rename_produces_zero_false_positives(tmp_path: Path) -> Non
     shutil.copytree(EXAMPLE_ROOT, ws_base)
     shutil.copytree(EXAMPLE_ROOT, ws_head)
 
-    # Rename table alias o -> ord in fact_order_fulfillment_revenue.sql without changing semantics
+    # Rename table alias r -> rec in fact_order_fulfillment_revenue.sql without changing semantics
     booking_path = ws_head / "models" / "marts" / "fact_order_fulfillment_revenue.sql"
-    booking_sql = """
-WITH orders AS (
-    SELECT
-        ord.order_id,
-        ord.charge_id,
-        ord.dim_customer_id,
-        ord.booking_status,
-        ord.order_date,
-        ord.gross_booking_amount
-    FROM {{ ref('stg_orders') }} AS ord
-    WHERE ord.booking_status != 'VOIDED'
-),
-recognized_orders AS (
-    SELECT
-        o.order_id,
-        o.charge_id,
-        o.dim_customer_id,
-        o.booking_status,
-        o.order_date,
-        l.recognition_date,
-        o.gross_booking_amount * fx.fx_rate_to_usd AS gross_booking_revenue_usd,
-        l.revenue_usd AS revenue_usd
-    FROM orders o
-    INNER JOIN {{ ref('fact_subscription_ledger_revenue') }} l
-        ON o.charge_id = l.charge_id
-    LEFT JOIN {{ ref('stg_fx_rates') }} fx
-        ON o.order_date = fx.rate_date
-    WHERE o.booking_status != 'VOIDED'
-      AND l.recognition_date IS NOT NULL
-)
-SELECT
-    order_id,
-    charge_id,
-    dim_customer_id,
-    booking_status,
-    order_date,
-    recognition_date,
-    gross_booking_revenue_usd,
-    revenue_usd
-FROM recognized_orders
-"""
-    booking_path.write_text(booking_sql.strip() + "\n", encoding="utf-8")
+    base_booking_sql = booking_path.read_text(encoding="utf-8")
+    renamed_booking_sql = (
+        base_booking_sql.replace("FROM recognized_ledger r", "FROM recognized_ledger AS rec")
+        .replace("r.", "rec.")
+    )
+    booking_path.write_text(renamed_booking_sql, encoding="utf-8")
 
     base_db = tmp_path / "base.sqlite"
     head_db = tmp_path / "head.sqlite"
@@ -639,5 +603,290 @@ verified_queries:
         assert "<migration_slice" in mig["rendered"]
         assert "fact_orders_to_dim_accounts AS fo (tenant_id, account_id) REFERENCES da (tenant_id, account_id)" in mig["rendered"]
         assert "v_legacy_orders" in mig["rendered"]
+
+
+def test_codex_astra_probes_ddl_collision_and_qualified_column_binding(tmp_path: Path) -> None:
+    """Probes #1 & #2: Multi-schema DDL leaf collision + qualified SELECT b.amount binding."""
+    # Probe #1: DB_A.S.ORDERS and DB_B.S.ORDERS leaf-name collision
+    ddl = """
+    CREATE TABLE DB_A.S.ORDERS (order_id NUMBER, a_only_col NUMBER, PRIMARY KEY (order_id));
+    CREATE TABLE DB_B.S.ORDERS (order_id NUMBER, b_only_col NUMBER, PRIMARY KEY (order_id));
+    """
+    (tmp_path / "multi_db.ddl").write_text(ddl, encoding="utf-8")
+
+    # Probe #2: SELECT b.amount from a JOIN b where both a and b have amount
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "a.sql").write_text("SELECT 1 AS id, 10 AS amount", encoding="utf-8")
+    (models_dir / "b.sql").write_text("SELECT 1 AS id, 20 AS amount", encoding="utf-8")
+    (models_dir / "c.sql").write_text(
+        "SELECT b.amount AS b_amt FROM {{ ref('a') }} AS a JOIN {{ ref('b') }} AS b ON a.id = b.id",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "probe12.sqlite"
+    with DataGraphStore(db_path) as store:
+        store.sync(tmp_path)
+        assert store.get_node("model:DB_A.S.ORDERS") is not None
+        assert store.get_node("model:DB_B.S.ORDERS") is not None
+        assert store.get_node("col:DB_A.S.ORDERS.a_only_col") is not None
+        assert store.get_node("col:DB_B.S.ORDERS.b_only_col") is not None
+
+        proj_edges = store.rows(
+            "SELECT source_id, target_id FROM edges WHERE kind = 'PROJECTS_COLUMN' AND target_id = 'col:c.b_amt'"
+        )
+        assert [str(r["source_id"]) for r in proj_edges] == ["col:b.amount"]
+
+
+def test_codex_astra_probes_delta_alias_swap_and_upstream_formula_drift(tmp_path: Path) -> None:
+    """Probes #3 & #4: SUM(o.amount) -> SUM(r.amount) and upstream mart formula drift."""
+    ws_base = tmp_path / "base"
+    ws_head = tmp_path / "head"
+    for ws in (ws_base, ws_head):
+        (ws / "models").mkdir(parents=True)
+        (ws / "semantic_views").mkdir(parents=True)
+        (ws / "models" / "orders.sql").write_text("SELECT 1 AS id, 100 AS amount", encoding="utf-8")
+        (ws / "models" / "refunds.sql").write_text("SELECT 1 AS id, 25 AS amount", encoding="utf-8")
+
+    sv_template = """
+    CREATE OR REPLACE SEMANTIC VIEW SV_SALES
+      TABLES (
+        o AS orders PRIMARY KEY (id),
+        r AS refunds PRIMARY KEY (id)
+      )
+      METRICS (
+        {metric_alias}.net_amt AS SUM({metric_alias}.amount)
+      )
+    ;
+    """
+    (ws_base / "semantic_views" / "sv.sql").write_text(sv_template.format(metric_alias="o"), encoding="utf-8")
+    (ws_head / "semantic_views" / "sv.sql").write_text(sv_template.format(metric_alias="r"), encoding="utf-8")
+
+    b_db = tmp_path / "b.sqlite"
+    h_db = tmp_path / "h.sqlite"
+    with DataGraphStore(b_db) as bs, DataGraphStore(h_db) as hs:
+        bs.sync(ws_base)
+        hs.sync(ws_head)
+        delta3 = compute_data_delta(bs, hs)
+        assert delta3["max_severity"] == "breaking"
+        assert any(
+            d["metric"] == "SV_SALES.net_amt" and d["kind"] == "source_table_changed"
+            for d in delta3["metric_drift"]
+        )
+
+    # Probe #4: Keep Semantic View identical, but change orders.amount formula from 100 to 100 * 100
+    (ws_head / "semantic_views" / "sv.sql").write_text(sv_template.format(metric_alias="o"), encoding="utf-8")
+    (ws_head / "models" / "orders.sql").write_text("SELECT 1 AS id, 100 * 100 AS amount", encoding="utf-8")
+    h2_db = tmp_path / "h2.sqlite"
+    with DataGraphStore(b_db) as bs, DataGraphStore(h2_db) as hs2:
+        hs2.sync(ws_head)
+        delta4 = compute_data_delta(bs, hs2)
+        assert delta4["max_severity"] == "breaking"
+        assert any(
+            d["metric"] == "SV_SALES.net_amt" and d["kind"] == "upstream_formula_changed"
+            for d in delta4["metric_drift"]
+        )
+
+
+def test_codex_astra_probes_freshness_new_file_and_snapshot_isolation(tmp_path: Path) -> None:
+    """Probes #5 & #6: New file added after sync fails verify_freshness(), and read_snapshot() pins SQLite WAL snapshot."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "m1.sql").write_text("SELECT 1 AS id", encoding="utf-8")
+    db_path = tmp_path / "store.sqlite"
+
+    with DataGraphStore(db_path) as store:
+        store.sync(ws)
+        # Probe #5: Add new .sql file without mutating existing file
+        (ws / "m2.sql").write_text("SELECT 2 AS id", encoding="utf-8")
+        with pytest.raises(StaleSnapshotError, match="new workspace file added"):
+            store.verify_freshness()
+
+        # Probe #6: Pin a read snapshot before syncing m2.sql and verify pinned reader still sees 1 model
+        with store.read_snapshot(check_freshness=False) as snap:
+            before_count = len(snap.rows("SELECT * FROM nodes WHERE kind = 'model'"))
+            assert before_count == 1
+            store.sync(ws)
+            during_count = len(snap.rows("SELECT * FROM nodes WHERE kind = 'model'"))
+            assert during_count == 1
+        after_count = len(store.rows("SELECT * FROM nodes WHERE kind = 'model'"))
+        assert after_count == 2
+
+
+def test_codex_astra_probes_validator_and_pii_ast_masking(tmp_path: Path) -> None:
+    """Probes #7, #8, #11, #13, #14: YAML duplicate/empty, SQL comment predicates + invalid relationships, != vs <>, AST PII masking, and 2-hop FK cycle."""
+    from datagraph_slicer.validator import (
+        build_migration_slice,
+        validate_cortex_yaml,
+        validate_semantic_view_ddl,
+    )
+
+    # Probe #13: customer_email || 'hash' AS contact must NOT count as masked PII
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "stg_users.sql").write_text(
+        "SELECT 1 AS user_id, customer_email || 'hash' AS contact_alias FROM raw_users",
+        encoding="utf-8",
+    )
+    # Probe #14: 2-table FK cycle A <-> B
+    (ws / "cycle.ddl").write_text(
+        """
+        CREATE TABLE ANALYTICS.PUBLIC.TABLE_A (
+          a_id NUMBER PRIMARY KEY,
+          b_id NUMBER,
+          status VARCHAR,
+          FOREIGN KEY (b_id) REFERENCES ANALYTICS.PUBLIC.TABLE_B(b_id)
+        );
+        CREATE TABLE ANALYTICS.PUBLIC.TABLE_B (
+          b_id NUMBER PRIMARY KEY,
+          a_id NUMBER,
+          FOREIGN KEY (a_id) REFERENCES ANALYTICS.PUBLIC.TABLE_A(a_id)
+        );
+        """,
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "val.sqlite"
+    with DataGraphStore(db_path) as store:
+        store.sync(ws)
+        col_contact = store.get_node("col:stg_users.contact_alias")
+        assert col_contact is not None
+        assert col_contact.unmasked_pii is True
+
+        # Probe #7: Empty {} and duplicate YAML keys
+        empty_res = validate_cortex_yaml(store, "{}")
+        assert empty_res["valid"] is False
+        assert any(d["code"] == "SV_YAML_SCHEMA_ERROR" for d in empty_res["diagnostics"])
+
+        dup_yaml = """
+name: dup_model
+tables:
+  - name: TABLE_A
+    name: TABLE_B
+"""
+        dup_res = validate_cortex_yaml(store, dup_yaml)
+        assert dup_res["valid"] is False
+        assert any(d["code"] == "SV_YAML_DUPLICATE_KEY" for d in dup_res["diagnostics"])
+
+        # Probe #8: Required predicate inside SQL comment + nonsense RELATIONSHIPS
+        commented_sv = """
+        -- status != 'VOIDED'
+        CREATE OR REPLACE SEMANTIC VIEW SV_COMMENT_BYPASS
+          TABLES (a AS ANALYTICS.PUBLIC.TABLE_A PRIMARY KEY (a_id))
+          RELATIONSHIPS (nonsense_garbage_entry)
+          METRICS (a.cnt AS COUNT(a.a_id))
+        ;
+        """
+        sv_res8 = validate_semantic_view_ddl(
+            store, commented_sv, required_predicates=["status != 'VOIDED'"]
+        )
+        assert sv_res8["valid"] is False
+        codes8 = {d["code"] for d in sv_res8["diagnostics"]}
+        assert "SV_INVALID_RELATIONSHIP_SYNTAX" in codes8
+        assert "SV_DROPPED_ELIGIBILITY_FILTER" in codes8
+
+        # Probe #11: != vs <> equivalence in required_predicates
+        diamond_sv = """
+        CREATE OR REPLACE SEMANTIC VIEW SV_DIAMOND_OK
+          TABLES (a AS ANALYTICS.PUBLIC.TABLE_A PRIMARY KEY (a_id))
+          FACTS (a.valid_id AS CASE WHEN a.status <> 'VOIDED' THEN a.a_id ELSE NULL END)
+          METRICS (a.cnt AS COUNT(a.valid_id))
+        ;
+        """
+        sv_res11 = validate_semantic_view_ddl(
+            store, diamond_sv, required_predicates=["status != 'VOIDED'"]
+        )
+        assert sv_res11["valid"] is True
+
+        # Probe #14: build_migration_slice must break 2-table FK cycle A <-> B
+        mig = build_migration_slice(store, target_tables=["TABLE_A", "TABLE_B"])
+        assert len(mig["relationships"]) == 1
+
+
+def test_codex_astra_probes_flow_top_level_where_direction_and_fanout(tmp_path: Path) -> None:
+    """Probe #12: Single-SELECT WHERE filter in flow, direction ordering, and right-table PK binding in join fan-out."""
+    from datagraph_slicer.flow import _assess_join_fan_out_risk
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "dim_a.ddl").write_text(
+        "CREATE TABLE ANALYTICS.PUBLIC.DIM_A (id NUMBER PRIMARY KEY, b_id NUMBER);",
+        encoding="utf-8",
+    )
+    (ws / "stg_base.sql").write_text(
+        "SELECT id, amount FROM raw_source WHERE status != 'CANCELLED'",
+        encoding="utf-8",
+    )
+    (ws / "mart_rev.sql").write_text(
+        "SELECT id, amount AS amount FROM {{ ref('stg_base') }} WHERE amount > 0",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "flow.sqlite"
+    with DataGraphStore(db_path) as store:
+        store.sync(ws)
+        # Left table has .id, right table DIM_A is joined on x.b_id (not x.id!) -> fan_out_risk must be 'possible'
+        assert _assess_join_fan_out_risk(store, "LEFT JOIN DIM_A AS x ON left_tbl.id = x.b_id") == "possible"
+        assert _assess_join_fan_out_risk(store, "LEFT JOIN DIM_A AS x ON left_tbl.a_id = x.id") == "none"
+
+        fwd = trace_flow(store, metric="amount", from_target="mart_rev", direction="forward")
+        bwd = trace_flow(store, metric="amount", from_target="mart_rev", direction="backward")
+        assert any("CANCELLED" in f["predicate"] for f in fwd["chain"]["filters"])
+        assert [s["step"] for s in fwd["steps"]] == list(reversed([s["step"] for s in bwd["steps"]]))
+
+
+def test_codex_astra_probes_track3_grader_hardening(tmp_path: Path) -> None:
+    """Probes #9, #10, #15: M06 constant query rejection, M01 target view/metric name enforcement, and sentinel PK uniqueness."""
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from benchmarks.run_migration_suite_bench import (
+        MIGRATION_TASKS,
+        _init_duckdb_sentinel,
+        _prepare_task_workspace,
+        grade_migration_submission,
+    )
+
+    # Probe #15: Verify FACT_RETENTION_COHORTS sentinel has unique (tenant_id, cohort_month, account_id) tuples
+    con = _init_duckdb_sentinel()
+    dup_rows = con.execute(
+        "SELECT tenant_id, cohort_month, account_id, COUNT(*) AS c FROM MARTS.FACT_RETENTION_COHORTS GROUP BY 1, 2, 3 HAVING COUNT(*) > 1"
+    ).fetchall()
+    assert dup_rows == []
+
+    # Probe #9: M06 constant query SELECT CAST(0.96 AS DOUBLE) with no tables must fail
+    m06 = next(t for t in MIGRATION_TASKS if t["id"].startswith("M06"))
+    ws06 = tmp_path / "m06"
+    ws06.mkdir()
+    with _prepare_task_workspace(ws06, m06) as store06:
+        cheating_yaml = """
+name: cheat_model
+verified_queries:
+  - name: cheat_q
+    question: nrr
+    sql: SELECT CAST(0.96 AS DOUBLE) AS net_revenue_retention
+"""
+        res9 = grade_migration_submission(store06, m06, cheating_yaml)
+        assert res9["passed"] is False
+        codes9 = {i["code"] for i in res9["issues"]}
+        assert "SV_YAML_SCHEMA_ERROR" in codes9
+        assert "SV_TRIVIAL_VERIFIED_QUERY" in codes9
+
+    # Probe #10: Renaming M01 target view or expected metric must fail
+    m01 = next(t for t in MIGRATION_TASKS if t["id"].startswith("M01"))
+    ws01 = tmp_path / "m01"
+    ws01.mkdir()
+    with _prepare_task_workspace(ws01, m01) as store01:
+        renamed_sql = (
+            m01["gold_sql"]
+            .replace(m01["target_view"], "SV_WRONG_VIEW")
+            .replace(m01["expected_metric"], "wrong_metric_name")
+        )
+        res10 = grade_migration_submission(store01, m01, renamed_sql)
+        assert res10["passed"] is False
+        assert any(i["code"] == "SV_SENTINEL_EXECUTION_FAILURE" for i in res10["issues"])
+
+
 
 

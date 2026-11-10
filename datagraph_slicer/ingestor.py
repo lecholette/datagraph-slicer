@@ -152,6 +152,34 @@ def is_pii_column_name(col_name: str) -> tuple[bool, str]:
     return False, ""
 
 
+_MASK_FUNC_NAME_RE = re.compile(
+    r"^(?:mask|mask_[a-z0-9_]+|[a-z0-9_]+_mask|sha2|sha256|sha512|md5|hash|hmac_sha256)$",
+    re.IGNORECASE,
+)
+
+
+def is_ast_pii_masked(expr_sql: str, masking_policy: str = "") -> bool:
+    """Verify whether a SQL expression masks PII via an explicit masking policy or an AST hash/mask function call."""
+    if masking_policy and masking_policy.strip():
+        return True
+    try:
+        ast = sqlglot.parse_one(expr_sql, read="snowflake")
+    except Exception:
+        return False
+    if ast is None:
+        return False
+    for node in ast.walk():
+        if isinstance(node, exp.Anonymous):
+            fn_name = str(node.name or "")
+            if _MASK_FUNC_NAME_RE.match(fn_name) and list(node.find_all(exp.Column)):
+                return True
+        elif isinstance(node, exp.Func):
+            fn_name = str(node.sql_name() or getattr(node, "name", "") or type(node).__name__)
+            if _MASK_FUNC_NAME_RE.match(fn_name) and list(node.find_all(exp.Column)):
+                return True
+    return False
+
+
 def classify_formula_additivity(formula: str) -> tuple[str, list[str]]:
     """Classify measure additivity ('additive', 'semi_additive', 'non_additive') and derive invariants."""
     try:
@@ -302,6 +330,15 @@ def _extract_select_ast_details(
     select_expr: exp.Expression,
 ) -> tuple[list[tuple[str, str, list[str], bool]], list[str], list[tuple[str, str, str]], str, bool]:
     """Extract (projections, where_filters, joins, group_by_grain, has_star) from a SELECT AST."""
+    alias_to_table: dict[str, str] = {}
+    for tbl_node in select_expr.find_all(exp.Table):
+        t_name = str(tbl_node.name or "").strip()
+        t_alias = str(tbl_node.alias or "").strip()
+        if t_name:
+            alias_to_table[t_name.lower()] = t_name
+            if t_alias:
+                alias_to_table[t_alias.lower()] = t_name
+
     projections: list[tuple[str, str, list[str], bool]] = []
     has_star = False
     for proj in select_expr.expressions:
@@ -320,8 +357,16 @@ def _extract_select_ast_details(
         referenced_cols: list[str] = []
         for col in proj.find_all(exp.Column):
             col_name = col.name
-            if col_name and col_name not in referenced_cols:
-                referenced_cols.append(col_name)
+            if not col_name:
+                continue
+            col_tbl = str(col.table or "").strip()
+            if col_tbl:
+                resolved_tbl = alias_to_table.get(col_tbl.lower(), col_tbl)
+                qual_ref = f"{resolved_tbl}.{col_name}"
+            else:
+                qual_ref = col_name
+            if qual_ref not in referenced_cols:
+                referenced_cols.append(qual_ref)
         is_agg = any(
             isinstance(node, (exp.AggFunc, exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max))
             for node in proj.walk()
@@ -524,13 +569,25 @@ def parse_sql_model_ast(
                                 (cp for cp in cte_projs if cp[0].lower() == alias.lower()),
                                 None,
                             )
-                            if matched and matched[1].split(".")[-1].lower() != alias.lower():
-                                resolved_expr = matched[1]
+                            if matched:
+                                if matched[1].split(".")[-1].lower() != alias.lower():
+                                    resolved_expr = matched[1]
                                 for r_c in matched[2]:
                                     if r_c not in resolved_refs:
                                         resolved_refs.append(r_c)
                                 resolved_agg = resolved_agg or matched[3]
                                 break
+                    # Strip local CTE qualifiers from resolved_refs and drop self-references when upstream refs exist
+                    cleaned_refs: list[str] = []
+                    for r_c in resolved_refs:
+                        if "." in r_c and r_c.split(".", 1)[0].lower() in cte_columns_map:
+                            stripped = r_c.split(".", 1)[1]
+                        else:
+                            stripped = r_c
+                        if stripped not in cleaned_refs:
+                            cleaned_refs.append(stripped)
+                    non_self_refs = [r_c for r_c in cleaned_refs if r_c.lower() != alias.lower()]
+                    resolved_refs = non_self_refs if non_self_refs else cleaned_refs
                     final_projs.append((alias, resolved_expr, resolved_refs, resolved_agg))
 
             cols_meta = (schema_meta or {}).get("columns_meta", {})
@@ -544,7 +601,7 @@ def parse_sql_model_ast(
                 is_pii, pii_tag = is_pii_column_name(alias)
                 if not is_pii:
                     for rc in ref_cols:
-                        rc_pii, rc_tag = is_pii_column_name(rc)
+                        rc_pii, rc_tag = is_pii_column_name(rc.split(".")[-1])
                         if rc_pii:
                             is_pii = True
                             pii_tag = rc_tag
@@ -552,13 +609,7 @@ def parse_sql_model_ast(
                 if declared_pii and not is_pii:
                     is_pii = True
                     pii_tag = str((c_meta.get("meta") or {}).get("pii_type") or "declared_pii")
-                is_masked = bool(
-                    mask_policy
-                    or "mask" in expr_sql.lower()
-                    or "sha2" in expr_sql.lower()
-                    or "md5" in expr_sql.lower()
-                    or "hash" in expr_sql.lower()
-                )
+                is_masked = is_ast_pii_masked(expr_sql, mask_policy)
                 norm_expr = normalize_sql_expr_alias_independent(expr_sql)
                 col_fp = hashlib.sha256(
                     f"{norm_expr}|{is_agg}".encode("utf-8")
@@ -765,10 +816,15 @@ def parse_semantic_view_sql(
 
     relationships_block = _extract_balanced_block(raw_sql, "RELATIONSHIPS")
     relationships: list[dict[str, Any]] = []
+    invalid_relationships: list[str] = []
     for entry in _split_top_level_commas(relationships_block):
+        clean_entry = re.sub(r"--[^\n]*", "", entry)
+        clean_entry = re.sub(r"/\*[\s\S]*?\*/", "", clean_entry).strip()
+        if not clean_entry:
+            continue
         m_rel = re.search(
-            r"([A-Za-z0-9_]+)\s+AS\s+([A-Za-z0-9_]+)\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_]+)(?:\s*\(([^)]+)\))?",
-            entry,
+            r"^([A-Za-z0-9_]+)\s+AS\s+([A-Za-z0-9_]+)\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_]+)(?:\s*\(([^)]+)\))?$",
+            clean_entry,
             re.IGNORECASE | re.DOTALL,
         )
         if m_rel:
@@ -786,6 +842,8 @@ def parse_semantic_view_sql(
                     "pk_cols": pk_cols,
                 }
             )
+        else:
+            invalid_relationships.append(clean_entry)
 
     facts_block = _extract_balanced_block(raw_sql, "FACTS")
     facts_list: list[dict[str, str]] = []
@@ -914,6 +972,7 @@ def parse_semantic_view_sql(
                     "additivity": additivity,
                     "derived_invariants": derived_invs,
                     "formula_norm": formula_norm,
+                    "alias_map": sv_alias_map or {},
                     "upstream_tables": [
                         {"table": t, "key": k} for t, k in upstream_tables
                     ],
@@ -933,9 +992,14 @@ def parse_semantic_view_sql(
             f_ast = sqlglot.parse_one(formula, read="snowflake")
             for col in f_ast.find_all(exp.Column):
                 if col.name:
+                    c_qual = str(col.table or "").strip().lower()
+                    if c_qual and c_qual in table_aliases:
+                        ref_target_col = f"{table_aliases[c_qual]['table']}.{col.name}"
+                    else:
+                        ref_target_col = col.name
                     edges.append(
                         DataEdge(
-                            source_id=f"col_ref:{col.name}",
+                            source_id=f"col_ref:{ref_target_col}",
                             target_id=measure_id,
                             kind="AGGREGATES_COLUMN",
                             expression=formula,
@@ -973,6 +1037,7 @@ def parse_semantic_view_sql(
             "upstream_tables": [{"table": t, "key": k} for t, k in upstream_tables],
             "table_aliases": table_aliases,
             "relationships": relationships,
+            "invalid_relationships": invalid_relationships,
             "facts": facts_list,
             "dimensions": dim_names,
         },
@@ -995,10 +1060,23 @@ def parse_snowflake_ddl_schema(
     nodes: list[DataNode] = []
     edges: list[DataEdge] = []
 
-    for m_hdr in _CREATE_TABLE_HEADER_RE.finditer(raw_sql):
+    all_headers = list(_CREATE_TABLE_HEADER_RE.finditer(raw_sql))
+    leaf_counts: dict[str, int] = {}
+    for m_h in all_headers:
+        fn = m_h.group(1).strip().strip('"`\'').replace("`", "")
+        sn = fn.split(".")[-1].strip('"`\'').lower()
+        leaf_counts[sn] = leaf_counts.get(sn, 0) + 1
+
+    for m_hdr in all_headers:
         full_table_name = m_hdr.group(1).strip().strip('"`\'').replace("`", "")
         short_table_name = full_table_name.split(".")[-1].strip('"`\'')
         schema_prefix = full_table_name.rsplit(".", 1)[0] if "." in full_table_name else project_name
+        has_leaf_collision = leaf_counts.get(short_table_name.lower(), 0) > 1
+        id_table_key = (
+            (full_table_name if "." in full_table_name else f"{schema_prefix}.{short_table_name}")
+            if has_leaf_collision
+            else short_table_name
+        )
 
         # Extract balanced parenthesized body of CREATE TABLE (...)
         start = m_hdr.end()
@@ -1116,7 +1194,7 @@ def parse_snowflake_ddl_schema(
                 col_defs.append((c_name, c_type, not_null))
 
         pk_str = ", ".join(pk_cols)
-        model_id = f"model:{short_table_name}"
+        model_id = f"model:{id_table_key}"
         nodes.append(
             DataNode(
                 node_id=model_id,
@@ -1141,14 +1219,14 @@ def parse_snowflake_ddl_schema(
             )
         )
         for c_name, c_type, not_null in col_defs:
-            col_id = f"col:{short_table_name}.{c_name}"
+            col_id = f"col:{id_table_key}.{c_name}"
             is_pii, pii_tag = is_pii_column_name(c_name)
             nodes.append(
                 DataNode(
                     node_id=col_id,
                     kind="column",
                     name=c_name,
-                    qualified_name=f"{short_table_name}.{c_name}",
+                    qualified_name=f"{id_table_key}.{c_name}",
                     domain=schema_prefix.lower(),
                     layer="marts",
                     file_path=rel_path,
@@ -1639,7 +1717,11 @@ def extract_workspace(
             tgt = name_lookup.get(ref_name.lower(), tgt)
 
         if src.startswith("col_ref:"):
-            col_leaf = src.split(":", 1)[1]
+            col_spec = src.split(":", 1)[1]
+            if "." in col_spec:
+                qual_part, col_leaf = col_spec.rsplit(".", 1)
+            else:
+                qual_part, col_leaf = "", col_spec
             parent_owner = ""
             if tgt in nodes:
                 parent_owner = str(
@@ -1648,13 +1730,33 @@ def extract_workspace(
                     or ""
                 )
             bound_col = ""
-            for up_mdl in model_upstreams.get(parent_owner, []):
-                if up_mdl.startswith("model:"):
-                    up_name = up_mdl.split(":", 1)[1]
-                    candidate_col = f"col:{up_name}.{col_leaf}"
-                    if candidate_col in nodes:
-                        bound_col = candidate_col
-                        break
+            if qual_part:
+                # Strictly bind to the specified upstream model/table qualifier
+                for up_mdl in model_upstreams.get(parent_owner, []):
+                    if up_mdl.startswith("model:"):
+                        up_name = up_mdl.split(":", 1)[1]
+                        if up_name.lower() == qual_part.lower() or up_name.split(".")[-1].lower() == qual_part.lower():
+                            for cand in nodes:
+                                if cand.lower() == f"col:{up_name}.{col_leaf}".lower():
+                                    bound_col = cand
+                                    break
+                            if bound_col:
+                                break
+                if not bound_col:
+                    for cand in nodes:
+                        if cand.lower() == f"col:{qual_part}.{col_leaf}".lower():
+                            bound_col = cand
+                            break
+            else:
+                for up_mdl in model_upstreams.get(parent_owner, []):
+                    if up_mdl.startswith("model:"):
+                        up_name = up_mdl.split(":", 1)[1]
+                        for cand in nodes:
+                            if cand.lower() == f"col:{up_name}.{col_leaf}".lower():
+                                bound_col = cand
+                                break
+                        if bound_col:
+                            break
             src = bound_col or f"col:{col_leaf}"
 
         key = (src, tgt, e.kind, e.expression, e.predicate)
@@ -1687,8 +1789,8 @@ def extract_workspace(
                 and src_node.unmasked_pii
                 and not tgt_node.unmasked_pii
             ):
-                expr_low = tgt_node.formula.lower()
-                if not any(m in expr_low for m in ("mask", "sha2", "md5", "hash")):
+                tgt_mask_pol = str(tgt_node.metadata.get("masking_policy") or "")
+                if not is_ast_pii_masked(tgt_node.formula, tgt_mask_pol):
                     nodes[ce.target_id] = DataNode(
                         node_id=tgt_node.node_id,
                         kind=tgt_node.kind,

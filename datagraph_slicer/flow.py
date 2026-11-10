@@ -87,11 +87,19 @@ def _resolve_flow_endpoint(
 
 def _assess_join_fan_out_risk(store: DataGraphStore, join_str: str) -> str:
     """Compare joined table's declared grain/PK against ON columns to classify fan-out risk ('none', 'possible', 'unknown')."""
-    m = re.search(r"JOIN\s+([A-Za-z0-9_]+)(?:\s+AS\s+[A-Za-z0-9_]+)?\s+ON\s+(.+)$", join_str, re.IGNORECASE)
+    m = re.search(
+        r"JOIN\s+([A-Za-z0-9_.]+)(?:\s+(?:AS\s+)?([A-Za-z0-9_]+))?\s+ON\s+(.+)$",
+        join_str,
+        re.IGNORECASE,
+    )
     if not m:
         return "unknown"
-    raw_tbl, on_clause = m.group(1), m.group(2)
-    short_tbl = raw_tbl.split("__")[-1]
+    raw_tbl, raw_alias, on_clause = m.group(1), m.group(2), m.group(3)
+    short_tbl = raw_tbl.split(".")[-1].split("__")[-1]
+    right_qualifiers = {short_tbl.lower(), raw_tbl.lower()}
+    if raw_alias and raw_alias.upper() not in {"ON", "USING"}:
+        right_qualifiers.add(raw_alias.lower())
+
     rows = store.rows(
         "SELECT grain, primary_key FROM nodes WHERE kind IN ('model', 'source') AND LOWER(name) = LOWER(?)",
         (short_tbl,),
@@ -102,8 +110,20 @@ def _assess_join_fan_out_risk(store: DataGraphStore, join_str: str) -> str:
     if not grain_str:
         return "unknown"
     grain_cols = {c.strip().lower() for c in grain_str.split(",") if c.strip()}
-    on_tokens = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", on_clause)}
-    if grain_cols and grain_cols.issubset(on_tokens):
+    if not grain_cols:
+        return "unknown"
+
+    # Extract columns bound to the right-hand joined table in equality predicates
+    bound_right_cols: set[str] = set()
+    for qual, col in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)", on_clause):
+        if qual.lower() in right_qualifiers:
+            bound_right_cols.add(col.lower())
+
+    # If the ON clause uses unqualified columns, allow unqualified matches only if not qualified by another alias
+    if not bound_right_cols and "." not in on_clause:
+        bound_right_cols = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", on_clause)}
+
+    if grain_cols.issubset(bound_right_cols):
         return "none"
     return "possible"
 
@@ -254,6 +274,36 @@ def _collect_lineage_chain(store: DataGraphStore, node: DataNode, metric: str) -
                         }
                     )
 
+        cte_filter_norms = {
+            normalize_sql_expr_alias_independent(f)
+            for c_row in cte_rows
+            for f in store._row_to_node(c_row).filters
+        }
+        for mf in mdl.filters:
+            mf_norm = normalize_sql_expr_alias_independent(mf)
+            if mf_norm not in cte_filter_norms:
+                all_filters.append(
+                    {
+                        "location": mdl.qualified_name,
+                        "predicate": mf,
+                        "conjunct_norm": mf_norm,
+                    }
+                )
+        cte_joins = {
+            j
+            for c_row in cte_rows
+            for j in store._row_to_node(c_row).joins
+        }
+        for mj in mdl.joins:
+            if mj not in cte_joins:
+                all_joins.append(
+                    {
+                        "location": mdl.qualified_name,
+                        "join": mj,
+                        "fan_out_risk": _assess_join_fan_out_risk(store, mj),
+                    }
+                )
+
         col_rows = store.rows(
             "SELECT * FROM nodes WHERE kind = 'column' AND file_path = ?",
             (mdl.file_path,),
@@ -389,6 +439,8 @@ def trace_flow(
             }
             for t in chain["transformations"]
         ]
+        if direction == "backward":
+            steps = list(reversed(steps))
         payload = {
             "schema": "datagraph-flow-v1",
             "mode": "single_lineage",

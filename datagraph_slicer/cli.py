@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice = sub.add_parser("slice", help="Emit bounded <semantic_slice> context for a metric, view, or table")
     p_slice.add_argument("anchors", nargs="*", help="Positional metric, view, or table anchors")
     p_slice.add_argument("--metric", action="append", default=[], help="Target semantic metric name (e.g. nrr)")
-    p_slice.add_argument("--view", action="append", default=[], help="Target Semantic View name")
+    p_slice.add_argument("--view", "--target-view", dest="view", action="append", default=[], help="Target Semantic View name")
     p_slice.add_argument("--table", action="append", default=[], help="Target dbt model or table name")
     p_slice.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
     p_slice.add_argument("--max-tokens", type=int, default=800, help="Token budget for slice output (default: 800)")
@@ -123,6 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     # 8. validate
     p_val = sub.add_parser("validate", help="Offline Snowflake Semantic View compiler-rule & Cortex YAML validator")
     p_val.add_argument("files", nargs="*", help="Semantic View .sql or Cortex .yaml files to validate")
+    p_val.add_argument("--semantic-view", action="append", default=[], help="Semantic View .sql file to validate")
+    p_val.add_argument("--cortex-yaml", action="append", default=[], help="Cortex Analyst .yaml file to validate")
     p_val.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
     p_val.add_argument("--require-predicate", action="append", default=[], help="Required row-eligibility predicate")
     p_val.add_argument("--format", choices=("json", "markdown"), default="markdown")
@@ -130,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 9. scaffold
     p_scaf = sub.add_parser("scaffold", help="Emit <migration_slice> for migrating tables & legacy views to a Snowflake Semantic View")
     p_scaf.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
-    p_scaf.add_argument("--view", default="SV_MIGRATED_ANALYTICS", help="Target Semantic View name")
+    p_scaf.add_argument("--view", "--target-view", dest="view", default="SV_MIGRATED_ANALYTICS", help="Target Semantic View name")
     p_scaf.add_argument("--table", action="append", default=[], help="Optional physical table filter")
     p_scaf.add_argument("--format", choices=("xml", "json"), default="xml")
 
@@ -307,10 +309,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "validate":
             db_path = _resolve_db_path(args.db)
+            target_files = [*args.files, *args.semantic_view, *args.cortex_yaml]
+            if not target_files:
+                raise DataGraphError("validate requires at least one Semantic View .sql or Cortex .yaml file")
             all_diags: list[dict[str, str]] = []
             all_valid = True
             with DataGraphStore(db_path, read_only=True) as store:
-                for fpath in args.files:
+                for fpath in target_files:
                     p = Path(fpath)
                     if not p.is_file():
                         raise DataGraphError(f"file not found: {fpath}")
