@@ -1,0 +1,507 @@
+"""SQLite storage, incremental SHA-256 sync, snapshot freshness checking, git revision indexing, and anchor resolution for datagraph-slicer."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+from time import monotonic
+from typing import Any
+
+from .ingestor import (
+    AmbiguousAnchorError,
+    AnchorNotFoundError,
+    DataGraphError,
+    DataNode,
+    StaleSnapshotError,
+    extract_workspace,
+)
+
+
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+    )
+    return env
+
+
+def _read_git_revision_blobs(root: Path, revision: str) -> dict[str, bytes]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "-r", "-z", revision],
+            capture_output=True,
+            check=True,
+            env=_git_env(),
+        )
+    except subprocess.CalledProcessError as exc:
+        raise DataGraphError(
+            f"invalid git revision '{revision}': {exc.stderr.decode('utf-8', 'replace').strip()}"
+        ) from exc
+
+    blobs: dict[str, bytes] = {}
+    for entry in proc.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        meta_part, _, rel_bytes = entry.partition(b"\t")
+        rel = rel_bytes.decode("utf-8", errors="replace")
+        if not rel.endswith((".sql", ".yml", ".yaml", "manifest.json")):
+            continue
+        parts = meta_part.decode("ascii", errors="ignore").split()
+        if len(parts) < 3 or parts[1] != "blob":
+            continue
+        blob_sha = parts[2]
+        cat_proc = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "blob", blob_sha],
+            capture_output=True,
+            check=True,
+            env=_git_env(),
+        )
+        blobs[rel] = cat_proc.stdout
+    return blobs
+
+
+def _scan_workspace_blobs(root: Path) -> dict[str, bytes]:
+    file_blobs: dict[str, bytes] = {}
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if any(
+            part.startswith(".") or part in {".venv", "venv", "__pycache__", "node_modules", "dbt_packages"}
+            for part in Path(rel).parts
+        ):
+            continue
+        if rel.endswith((".sql", ".yml", ".yaml", "manifest.json")):
+            file_blobs[rel] = p.read_bytes()
+    return file_blobs
+
+
+class DataGraphStore:
+    """Transactional SQLite store for DataGraph nodes, edges, diagnostics, and verified queries."""
+
+    def __init__(self, db_path: str | Path, read_only: bool = False):
+        self.db_path = Path(db_path)
+        self.read_only = read_only
+        if read_only:
+            if not self.db_path.is_file():
+                raise DataGraphError(f"database does not exist: {self.db_path}")
+            uri = f"file:{self.db_path.resolve()}?mode=ro"
+            self.db = sqlite3.connect(uri, uri=True)
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(str(self.db_path))
+        self.db.row_factory = sqlite3.Row
+        if not read_only:
+            self._init_schema()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> "DataGraphStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _init_schema(self) -> None:
+        with self.db:
+            self.db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS files (
+                    path TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    loc INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS nodes (
+                    node_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    qualified_name TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    layer TEXT NOT NULL DEFAULT '',
+                    file_path TEXT NOT NULL DEFAULT '',
+                    grain TEXT NOT NULL DEFAULT '',
+                    primary_key TEXT NOT NULL DEFAULT '',
+                    formula TEXT NOT NULL DEFAULT '',
+                    critical_invariant TEXT NOT NULL DEFAULT '',
+                    data_type TEXT NOT NULL DEFAULT '',
+                    pii_tag TEXT NOT NULL DEFAULT '',
+                    unmasked_pii INTEGER NOT NULL DEFAULT 0,
+                    sql_text TEXT NOT NULL DEFAULT '',
+                    filters_json TEXT NOT NULL DEFAULT '[]',
+                    joins_json TEXT NOT NULL DEFAULT '[]',
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
+                CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(LOWER(name));
+                CREATE INDEX IF NOT EXISTS idx_nodes_qual ON nodes(LOWER(qualified_name));
+
+                CREATE TABLE IF NOT EXISTS edges (
+                    source_id TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    expression TEXT NOT NULL DEFAULT '',
+                    join_type TEXT NOT NULL DEFAULT '',
+                    join_condition TEXT NOT NULL DEFAULT '',
+                    predicate TEXT NOT NULL DEFAULT '',
+                    line INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(source_id, kind);
+                CREATE INDEX IF NOT EXISTS idx_edges_tgt ON edges(target_id, kind);
+
+                CREATE TABLE IF NOT EXISTS verified_queries (
+                    query_id TEXT PRIMARY KEY,
+                    view_id TEXT NOT NULL,
+                    metric_name TEXT NOT NULL DEFAULT '',
+                    question TEXT NOT NULL,
+                    sql_query TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_vqr_view ON verified_queries(view_id);
+                CREATE INDEX IF NOT EXISTS idx_vqr_metric ON verified_queries(LOWER(metric_name));
+
+                CREATE TABLE IF NOT EXISTS diagnostics (
+                    code TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    line INTEGER NOT NULL DEFAULT 1
+                );
+                """
+            )
+
+    def rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        return list(self.db.execute(sql, params).fetchall())
+
+    def sync(self, workspace_root: str | Path, *, revision: str | None = None) -> dict[str, Any]:
+        t0 = monotonic()
+        root = Path(workspace_root).resolve()
+        if not root.is_dir():
+            raise DataGraphError(f"workspace directory not found: {root}")
+
+        file_blobs = _read_git_revision_blobs(root, revision) if revision else _scan_workspace_blobs(root)
+        new_shas = {
+            rel: hashlib.sha256(raw).hexdigest()
+            for rel, raw in file_blobs.items()
+        }
+        old_shas = {
+            str(r["path"]): str(r["sha256"])
+            for r in self.rows("SELECT path, sha256 FROM files")
+        }
+        old_meta = {str(r["key"]): str(r["value"]) for r in self.rows("SELECT key, value FROM meta")}
+        target_rev = revision or "WORKING_TREE"
+
+        changed_files = [
+            rel for rel, sha in new_shas.items() if old_shas.get(rel) != sha
+        ] + [rel for rel in old_shas if rel not in new_shas]
+
+        if (
+            old_shas
+            and not changed_files
+            and old_meta.get("workspace_root") == str(root)
+            and old_meta.get("revision") == target_rev
+        ):
+            elapsed_ms = round((monotonic() - t0) * 1000.0, 2)
+            counts: dict[str, int] = {}
+            for row in self.rows("SELECT kind, COUNT(*) AS n FROM nodes GROUP BY kind"):
+                counts[str(row["kind"])] = int(row["n"])
+            return {
+                "project": old_meta.get("project_name", "dbt_warehouse"),
+                "workspace_root": str(root),
+                "revision": target_rev,
+                "incremental_noop": True,
+                "files_indexed": len(new_shas),
+                "files_reparsed": 0,
+                "nodes_indexed": sum(counts.values()),
+                "edges_indexed": int(self.rows("SELECT COUNT(*) AS n FROM edges")[0]["n"]),
+                "verified_queries_indexed": int(
+                    self.rows("SELECT COUNT(*) AS n FROM verified_queries")[0]["n"]
+                ),
+                "diagnostics_count": int(
+                    self.rows("SELECT COUNT(*) AS n FROM diagnostics")[0]["n"]
+                ),
+                "diagnostics_recorded": int(
+                    self.rows("SELECT COUNT(*) AS n FROM diagnostics")[0]["n"]
+                ),
+                "node_counts_by_kind": counts,
+                "elapsed_ms": elapsed_ms,
+            }
+
+        extraction = extract_workspace(root, file_blobs=file_blobs)
+
+        with self.db:
+            self.db.execute("DELETE FROM files")
+            self.db.execute("DELETE FROM nodes")
+            self.db.execute("DELETE FROM edges")
+            self.db.execute("DELETE FROM verified_queries")
+            self.db.execute("DELETE FROM diagnostics")
+            self.db.execute("DELETE FROM meta")
+
+            self.db.executemany(
+                "INSERT INTO meta(key, value) VALUES (?, ?)",
+                [
+                    ("workspace_root", str(root)),
+                    ("project_name", extraction.project_name),
+                    ("revision", target_rev),
+                ],
+            )
+            self.db.executemany(
+                "INSERT INTO files(path, sha256, kind, loc) VALUES (?, ?, ?, ?)",
+                [
+                    (rel, sha, kind, loc)
+                    for rel, (sha, kind, loc) in sorted(extraction.files.items())
+                ],
+            )
+            self.db.executemany(
+                """
+                INSERT INTO nodes(
+                    node_id, kind, name, qualified_name, domain, layer, file_path,
+                    grain, primary_key, formula, critical_invariant, data_type,
+                    pii_tag, unmasked_pii, sql_text, filters_json, joins_json, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        n.node_id,
+                        n.kind,
+                        n.name,
+                        n.qualified_name,
+                        n.domain,
+                        n.layer,
+                        n.file_path,
+                        n.grain,
+                        n.primary_key,
+                        n.formula,
+                        n.critical_invariant,
+                        n.data_type,
+                        n.pii_tag,
+                        1 if n.unmasked_pii else 0,
+                        n.sql_text,
+                        json.dumps(list(n.filters)),
+                        json.dumps(list(n.joins)),
+                        json.dumps(n.metadata, sort_keys=True),
+                    )
+                    for n in extraction.nodes.values()
+                ],
+            )
+            self.db.executemany(
+                """
+                INSERT INTO edges(
+                    source_id, target_id, kind, expression, join_type, join_condition, predicate, line
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        e.source_id,
+                        e.target_id,
+                        e.kind,
+                        e.expression,
+                        e.join_type,
+                        e.join_condition,
+                        e.predicate,
+                        e.line,
+                    )
+                    for e in extraction.edges
+                ],
+            )
+            self.db.executemany(
+                """
+                INSERT INTO verified_queries(query_id, view_id, metric_name, question, sql_query)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (v.query_id, v.view_id, v.metric_name, v.question, v.sql_query)
+                    for v in extraction.verified_queries
+                ],
+            )
+            self.db.executemany(
+                """
+                INSERT INTO diagnostics(code, file_path, node_id, message, line)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (d.code, d.file_path, d.node_id, d.message, d.line)
+                    for d in extraction.diagnostics
+                ],
+            )
+
+        elapsed_ms = round((monotonic() - t0) * 1000.0, 2)
+        counts = {}
+        for row in self.rows("SELECT kind, COUNT(*) AS n FROM nodes GROUP BY kind"):
+            counts[str(row["kind"])] = int(row["n"])
+        return {
+            "project": extraction.project_name,
+            "workspace_root": str(root),
+            "revision": target_rev,
+            "incremental_noop": False,
+            "files_indexed": len(extraction.files),
+            "files_reparsed": len(changed_files),
+            "nodes_indexed": len(extraction.nodes),
+            "edges_indexed": len(extraction.edges),
+            "verified_queries_indexed": len(extraction.verified_queries),
+            "diagnostics_count": len(extraction.diagnostics),
+            "diagnostics_recorded": len(extraction.diagnostics),
+            "node_counts_by_kind": counts,
+            "elapsed_ms": elapsed_ms,
+        }
+
+    def list_diagnostics(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "code": str(r["code"]),
+                "file_path": str(r["file_path"]),
+                "node_id": str(r["node_id"]),
+                "message": str(r["message"]),
+                "line": int(r["line"]),
+            }
+            for r in self.rows("SELECT code, file_path, node_id, message, line FROM diagnostics")
+        ]
+
+    @contextlib.contextmanager
+    def read_snapshot(self, *, check_freshness: bool = False):
+        if check_freshness:
+            self.verify_freshness()
+        yield self
+
+    def verify_freshness(self) -> None:
+        meta_rows = {r["key"]: r["value"] for r in self.rows("SELECT key, value FROM meta")}
+        if meta_rows.get("revision", "WORKING_TREE") != "WORKING_TREE":
+            return
+        root_str = meta_rows.get("workspace_root")
+        if not root_str:
+            return
+        root = Path(root_str)
+        if not root.is_dir():
+            return
+        for row in self.rows("SELECT path, sha256 FROM files"):
+            fpath = root / str(row["path"])
+            if not fpath.is_file():
+                raise StaleSnapshotError(
+                    f"indexed file removed since sync: {row['path']} (re-run 'datagraph-slicer sync' or pass '--snapshot')"
+                )
+            curr_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            if curr_sha != str(row["sha256"]):
+                raise StaleSnapshotError(
+                    f"indexed file modified since sync: {row['path']} (re-run 'datagraph-slicer sync' or pass '--snapshot')"
+                )
+
+    def get_node(self, node_id: str) -> DataNode | None:
+        rows = self.rows("SELECT * FROM nodes WHERE node_id = ?", (node_id,))
+        if not rows:
+            return None
+        return self._row_to_node(rows[0])
+
+    @staticmethod
+    def _row_to_node(row: sqlite3.Row) -> DataNode:
+        return DataNode(
+            node_id=str(row["node_id"]),
+            kind=str(row["kind"]),
+            name=str(row["name"]),
+            qualified_name=str(row["qualified_name"]),
+            domain=str(row["domain"]),
+            layer=str(row["layer"]),
+            file_path=str(row["file_path"]),
+            grain=str(row["grain"]),
+            primary_key=str(row["primary_key"]),
+            formula=str(row["formula"]),
+            critical_invariant=str(row["critical_invariant"]),
+            data_type=str(row["data_type"]),
+            pii_tag=str(row["pii_tag"]),
+            unmasked_pii=bool(row["unmasked_pii"]),
+            sql_text=str(row["sql_text"]),
+            filters=tuple(json.loads(row["filters_json"] or "[]")),
+            joins=tuple(json.loads(row["joins_json"] or "[]")),
+            metadata=json.loads(row["metadata_json"] or "{}"),
+        )
+
+    def resolve_anchor(
+        self,
+        anchor: str,
+        preferred_kinds: tuple[str, ...] = (),
+        *,
+        strict: bool = False,
+    ) -> DataNode:
+        clean = anchor.strip()
+        for prefix, p_kind in (
+            ("metric:", "measure"),
+            ("measure:", "measure"),
+            ("dim:", "dimension"),
+            ("dimension:", "dimension"),
+            ("view:", "semantic_view"),
+            ("semantic_view:", "semantic_view"),
+            ("table:", "model"),
+            ("model:", "model"),
+            ("source:", "source"),
+            ("col:", "column"),
+            ("column:", "column"),
+            ("cte:", "cte"),
+            ("exposure:", "exposure"),
+        ):
+            if clean.lower().startswith(prefix):
+                clean = clean[len(prefix) :]
+                preferred_kinds = (p_kind, *preferred_kinds)
+                break
+
+        direct = self.get_node(anchor.strip())
+        if direct is not None:
+            return direct
+
+        # 1. Exact qualified_name match first
+        exact_qual = self.rows(
+            "SELECT * FROM nodes WHERE LOWER(qualified_name) = LOWER(?) OR LOWER(node_id) = LOWER(?)",
+            (clean, clean),
+        )
+        if exact_qual:
+            nodes = [self._row_to_node(r) for r in exact_qual]
+            if preferred_kinds:
+                for pk in preferred_kinds:
+                    matching = [n for n in nodes if n.kind == pk]
+                    if matching:
+                        return matching[0]
+            return nodes[0]
+
+        # 2. Match by leaf name or project-stripped name
+        short_leaf = clean.split(".")[-1]
+        candidates = self.rows(
+            "SELECT * FROM nodes WHERE LOWER(name) = LOWER(?) OR LOWER(name) = LOWER(?)",
+            (clean, short_leaf),
+        )
+        if not candidates:
+            for m_row in self.rows("SELECT * FROM nodes WHERE kind = 'measure'"):
+                meta = json.loads(m_row["metadata_json"] or "{}")
+                syns = [str(s).lower() for s in meta.get("synonyms", [])]
+                if clean.lower() in syns or short_leaf.lower() in syns:
+                    candidates.append(m_row)
+
+        if not candidates:
+            all_names = [
+                str(r["qualified_name"])
+                for r in self.rows(
+                    "SELECT qualified_name FROM nodes WHERE kind IN ('measure', 'semantic_view', 'model', 'source')"
+                )
+            ]
+            hints = [n for n in all_names if short_leaf.lower() in n.lower()] or all_names[:6]
+            raise AnchorNotFoundError(anchor, hints)
+
+        nodes = [self._row_to_node(r) for r in candidates]
+        if preferred_kinds:
+            for pk in preferred_kinds:
+                matching = [n for n in nodes if n.kind == pk]
+                if matching:
+                    if strict and len(matching) > 1:
+                        raise AmbiguousAnchorError(anchor, [m.qualified_name for m in matching])
+                    return matching[0]
+        if strict and len(nodes) > 1:
+            raise AmbiguousAnchorError(anchor, [n.qualified_name for n in nodes])
+        return nodes[0]

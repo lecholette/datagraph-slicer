@@ -3,15 +3,16 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "codegraph-slicer"
-version = "0.3.7"
-description = "Static Python, Java, TypeScript/TSX, and JavaScript/JSX code graph: repo maps, symbol slices, local flow slices, task routing, and base-vs-head deltas"
+name = "datagraph-slicer"
+version = "0.1.0"
+description = "Static data warehouse, dbt, and Snowflake Semantic View graph slicer: semantic slices, column-lineage RCA flow, blast-radius impact, task routing, and metric-drift deltas"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
-    "tree-sitter>=0.24",
-    "tree-sitter-language-pack>=0.7",
+    "sqlglot>=25.0",
+    "pyyaml>=6.0",
+    "jinja2>=3.1",
 ]
 authors = [{name = "Chris Cholette"}]
 license-files = ["LICENSE", "NOTICE"]
@@ -23,13 +24,13 @@ classifiers = [
 ]
 
 [project.scripts]
-codegraph-slicer = "codegraph_slicer.cli:main"
+datagraph-slicer = "datagraph_slicer.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/lecholette/codegraph-slicer"
+Homepage = "https://github.com/lecholette/datagraph-slicer"
 
 [tool.setuptools]
-packages = ["codegraph_slicer"]
+packages = ["datagraph_slicer"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

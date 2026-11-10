@@ -1,306 +1,58 @@
-# codegraph-slicer
+# datagraph-slicer
 
-**Give your coding agent the relevant code before it edits.**
+Static data warehouse, `dbt`, and Snowflake Semantic View graph slicer: bounded `<semantic_slice>` LLM context extraction, column-level CTE lineage & root-cause analysis (`flow`), downstream BI/Agent blast-radius (`impact`), `<25ms` semantic prompt routing (`route`), PageRank warehouse maps (`map`), and pre-commit/CI metric-drift & PII governance (`delta`).
 
-Ask a coding agent to change a method in a large repository and it can spend its first dozen turns finding the file, reading hundreds of lines of unrelated helpers, and chasing callers across packages. By the time it starts editing, critical DTO contracts, constructor state wiring, or caller assumptions may still be missing.
+## Architectural Docs
 
-`codegraph-slicer` gives your agent a different starting point: the target implementation, enclosing class contracts, upstream callers, and downstream dependencies in one bounded XML context slice.
+- **Reflections & Ecosystem Gap Analysis**: [`docs/datagraph_slicer_reflections_2026.md`](docs/datagraph_slicer_reflections_2026.md)
+- **Claude Fable 5.2 System Design Specification**: [`docs/fable_5_2_datagraph_slicer_design.md`](docs/fable_5_2_datagraph_slicer_design.md)
 
-Install the CLI and bundled skill, and your agent automatically checks repository structure before drowning in raw file reads. Small, straightforward tasks bypass slicing and go directly to the files; large monoliths and cross-package changes get structural context first.
+## Quick Start (`examples/acme_warehouse`)
 
-**`v0.3.7`** · Python 3.12+ · **Python, Java, TypeScript, and JavaScript** · Apache 2.0
-
----
-
-## How It Works
-
-From the moment you install the CLI and skill, your agent has a structural workflow before reading large source files:
-
-1. **Index (`sync`)**: Indexes Python (`.py`), Java (`.java`), TypeScript (`.ts`, `.tsx`), and JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) source trees into a local SQLite graph (`~1s` on ~300-file repositories).
-2. **Orient & Route (`map --recommend-workflow` or `route`)**: Evaluates repository scale, coupling, and monoliths (`>= 300` lines, `>= 15` definitions, or `CC >= 25`). Compact scopes automatically bypass slicing (`map_then_read`); monolithic or coupled scopes surface exact `slice_targets`.
-3. **Front-Load Bounded Context (`slice --format xml`)**: Extracts 3–8 target symbols in a single deduplicated, token-budgeted XML envelope (`<types_and_schemas>`, `<upstream_callers>`, `<downstream_dependencies>`, `<target_implementations>`).
-4. **Read Only What Remains**: Uses line-bounded reads only where condensed blocks or signature stubs need inspection, avoiding the double-context tax of loading both full files and slices.
-5. **Verify Impact & Boundaries (`impact`, `flow`, `delta`)**: Traces caller blast radius, intraprocedural Python control/data flow, and base-vs-head import or cycle regressions alongside your test suite.
-
----
-
-## Table of Contents
-
-- [Installation](#installation)
-- [The Basic Workflow](#the-basic-workflow)
-- [Benchmark Results (`v0.3.7`)](#benchmark-results-v037)
-- [When Something Goes Wrong](#when-something-goes-wrong)
-- [What's Inside](#whats-inside)
-- [Philosophy](#philosophy)
-- [License](#license)
-
----
-
-## Installation
-
-### 1. Install the CLI
-
-Requires **Python 3.12+** and Git.
-
-```sh
-# With uv (recommended):
-uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.7"
-
-# Or with pip:
-python3 -m pip install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.7"
+### 1. Index a dbt Project + Snowflake Semantic Views (`sync`)
+```bash
+datagraph-slicer sync examples/acme_warehouse --db /tmp/warehouse.sqlite
 ```
 
-Verify installation:
-
-```sh
-codegraph-slicer --version
-codegraph-slicer --help
+### 2. Bounded Semantic Context Slice (`slice`)
+```bash
+datagraph-slicer slice --db /tmp/warehouse.sqlite --metric nrr --format xml --max-tokens 800
+```
+Output (`< 400` tokens):
+```xml
+<semantic_slice metric="nrr" domain="investor_relations">
+  <target_measure name="nrr" grain="report_month, hierarchy">
+    <formula>SUM(p2_arr_usd) / SUM(p1_arr_usd)</formula>
+    <critical_invariant>Never sum Core Platform NRR + Add-On NRR for Consolidated; ratio of sums only.</critical_invariant>
+  </target_measure>
+  <upstream_dependencies>
+    <view name="SV_FINANCE_IR" grain="month_end_date" />
+    <table name="BASE_NRR_COHORTS" key="dim_customer_id" />
+  </upstream_dependencies>
+  <verified_queries>
+    <query question="May 2026 Consolidated NRR">SELECT SUM(p2_arr_usd) / SUM(p1_arr_usd) AS nrr FROM SV_FINANCE_IR WHERE month_end_date = '2026-05-31' AND hierarchy = 'Standalone';</query>
+  </verified_queries>
+</semantic_slice>
 ```
 
-### 2. Add the Skill to Your Coding Harness
-
-The bundled [`SKILL.md`](.claude/skills/codegraph-slicer/SKILL.md) works across major agent harnesses. Set the skill URL once, then run the block for your harness:
-
-```sh
-SKILL_URL="https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.7/.claude/skills/codegraph-slicer/SKILL.md"
+### 3. Comparative Column-Lineage & Filter RCA (`flow`)
+```bash
+datagraph-slicer flow --db /tmp/warehouse.sqlite --metric revenue_usd --from mart --to netsuite
 ```
+Highlights shared upstream models (`fact_subscription_ledger_revenue`, `stg_fx_rates`), grain transitions, CTE projection expressions, and exact `WHERE` filter divergences (`WHERE booking_status <> 'VOIDED'` and `WHERE NOT recognition_date IS NULL` in `fact_order_fulfillment_revenue.recognized_ledger` vs. `WHERE gl_account_type = 'REVENUE'` in `fact_erp_revenue_reconciliation.netsuite_raw_gl`).
 
-#### Claude Code
-
-```sh
-mkdir -p "$HOME/.claude/skills/codegraph-slicer"
-curl -fsSL "$SKILL_URL" -o "$HOME/.claude/skills/codegraph-slicer/SKILL.md"
+### 4. Warehouse-to-Agent/BI Blast Radius (`impact`)
+```bash
+datagraph-slicer impact --db /tmp/warehouse.sqlite --table dbt_warehouse.fact_subscription_ledger_revenue
 ```
+Reports:
+- **3 upstream dbt staging models** (`stg_usage_settlements`, `stg_fx_rates`, `stg_stripe_charges`)
+- **3 downstream semantic views** (`SV_ORDER_REVENUE`, `SV_ERP_GL`, `SV_LEDGER_REVENUE`)
+- **1 Cortex Agent** (`FINANCE_ANALYST_AGENT`)
+- **14 ThoughtSpot/Streamlit liveboards**
 
-#### Cursor
-
-```sh
-# Global user skill:
-mkdir -p "$HOME/.cursor/skills/codegraph-slicer"
-curl -fsSL "$SKILL_URL" -o "$HOME/.cursor/skills/codegraph-slicer/SKILL.md"
-
-# Or repository-scoped skill:
-mkdir -p .cursor/skills/codegraph-slicer
-curl -fsSL "$SKILL_URL" -o .cursor/skills/codegraph-slicer/SKILL.md
+### 5. CI Metric Drift, Filter, Cycle & PII Audit (`delta`)
+```bash
+datagraph-slicer delta --base origin/main --head HEAD --workspace examples/acme_warehouse --fail-on breaking
 ```
-
-#### Codex
-
-```sh
-# Repository-scoped skill:
-mkdir -p .agents/skills/codegraph-slicer
-curl -fsSL "$SKILL_URL" -o .agents/skills/codegraph-slicer/SKILL.md
-
-# Or user-scoped skill:
-mkdir -p "$HOME/.codex/skills/codegraph-slicer"
-curl -fsSL "$SKILL_URL" -o "$HOME/.codex/skills/codegraph-slicer/SKILL.md"
-```
-
-#### Gemini CLI
-
-```sh
-mkdir -p "$HOME/.gemini/skills/codegraph-slicer"
-curl -fsSL "$SKILL_URL" -o "$HOME/.gemini/skills/codegraph-slicer/SKILL.md"
-```
-
-#### Antigravity
-
-```sh
-mkdir -p "$HOME/.gemini/config/skills/codegraph-slicer"
-curl -fsSL "$SKILL_URL" -o "$HOME/.gemini/config/skills/codegraph-slicer/SKILL.md"
-```
-
-#### OpenCode
-
-```sh
-mkdir -p "$HOME/.config/opencode/skills/codegraph-slicer"
-curl -fsSL "$SKILL_URL" -o "$HOME/.config/opencode/skills/codegraph-slicer/SKILL.md"
-```
-
----
-
-## The Basic Workflow
-
-### 1. Sync the Repository (`sync`)
-
-Keep the index outside the repository or in a git-ignored dot-directory (such as `.codegraph/`). Hidden dot-directories are automatically ignored during workspace indexing.
-
-```sh
-GRAPH="${CODEGRAPH_DB:-$(mktemp -d)/graph.sqlite}"
-codegraph-slicer sync . --db "$GRAPH"
-
-# Or index a specific Git revision:
-codegraph-slicer sync . --revision HEAD --db /tmp/head.sqlite
-```
-
-`sync` is incremental: unchanged files are not reparsed when re-syncing after edits.
-
-### 2. Orient & Route (`map --recommend-workflow` and `route`)
-
-Check repository structure and scale before reading source files:
-
-```sh
-# Ranked PageRank repository map + scale recommendation at the top of the report:
-codegraph-slicer map --db "$GRAPH" --recommend-workflow --format markdown
-
-# Or route a specific task prompt directly to resolved anchors and monolith slice targets:
-codegraph-slicer route --db "$GRAPH" \
-  --prompt "Update CheckoutHandler.processOrder and inspect its callers" \
-  --format json
-```
-
-`ScaleRecommendation` classifies the repository into one of four modes:
-
-| Mode | When It Triggers | Recommended Action |
-| :--- | :--- | :--- |
-| **`map_then_read`** (`bypass_slicer: true`) | Compact scope (`< 30` files & `< 5,000` LOC in Java/TS/JS, or `< 50` files & `< 7,500` LOC in Python) with no monoliths (`>= 300` lines, `>= 15` definitions, or `CC >= 25`) and `< 40` cross-file edges. | Read the target files directly; skip `slice` and `delta`. |
-| **`slice_monoliths`** (`bypass_slicer: false`) | One or more source files are monoliths (`>= 300` lines, `>= 15` definitions with `>= 200` lines, or `CC >= 25`), even in small-file-count repositories. | Slice symbols inside the monolithic files listed in `slice_targets` instead of reading them end-to-end. |
-| **`graph_optional`** (`bypass_slicer: false`) | Multi-package or strongly coupled repository (`>= 30` files, `>= 5,000` LOC, or `>= 40` cross-file edges). | Front-load a batched `slice` for target symbols across packages. |
-| **`direct_read`** | Empty or unparsed index. | Inspect source files directly. |
-
-### 3. Extract One Bounded XML Context Slice (`slice`)
-
-Batch 3–8 target anchors into a single call so shared types and callers are deduplicated:
-
-```sh
-codegraph-slicer slice --db "$GRAPH" --max-tokens 8000 --format xml \
-  src/main/java/com/acme/orders/OrderPipeline.java:OrderPipeline.dispatchDueOrders \
-  src/main/java/com/acme/checkout/CheckoutHandler.java:CheckoutHandler \
-  src/main/java/com/acme/validation/OrderPolicyValidator.java:OrderPolicyValidator
-```
-
-The XML slice organizes structural context into four deterministic sections:
-
-| XML Section | Contents |
-| :--- | :--- |
-| **`<types_and_schemas>`** | Enclosing class fields/constructors, inherited types, `@property` getters, JSDoc types, and instantiated DTOs (`USES_TYPE` / `INHERITS` up to 2 hops) with non-called methods folded to 1-line signatures. |
-| **`<upstream_callers>`** | Direct 1-hop caller snippets and dispatch windows showing how targets are invoked. |
-| **`<downstream_dependencies>`** | Callee signatures, 1-line return hints, and compact same-file helper bodies (`<= 40` lines). |
-| **`<target_implementations>`** | Placed at the tail of the XML envelope with top-level file imports and class header preambles preserved. |
-
-### 4. Check Blast Radius, Data Flow, and Structural Deltas (`impact`, `flow`, `delta`)
-
-```sh
-# Transitive caller blast radius before changing a signature or return contract:
-codegraph-slicer impact src/service/handler.py:RequestHandler.handle \
-  --db "$GRAPH" --max-depth 3 --max-nodes 200 --format markdown
-
-# Intraprocedural Python control and data-flow slice for a specific variable:
-codegraph-slicer flow src/service/handler.py:RequestHandler.handle \
-  --db "$GRAPH" --variable total --line 42 --direction backward --format markdown
-
-# Base-vs-head structural delta, cycle detection, and import-boundary enforcement:
-cp "$GRAPH" /tmp/head.sqlite
-codegraph-slicer sync . --db /tmp/head.sqlite
-codegraph-slicer delta --base-db "$GRAPH" --head-db /tmp/head.sqlite \
-  --forbid-import com.enterprise.runtime com.enterprise.execution --max-tokens 8000
-```
-
----
-
-## Benchmark Results (`v0.3.7`)
-
-### 1. Enterprise JavaScript Hard Monorepo (`289` `.js` Files, `44,219` LOC, `89` Tests + `6` Cross-Package Contracts)
-
-Evaluated across five coding models on a 12-package enterprise CommonJS JavaScript repository containing `400–520`-line monolithic strategy/orchestration classes, barrel `index.js` re-exports, and `273` decoy modules (zero post-hoc fixups):
-
-| Model | Baseline (No Slicer) | With `codegraph-slicer v0.3.7` | Delta |
-| :--- | :--- | :--- | :--- |
-| **`gpt-6-luna`** | `69/89 (77.5%)`, `6/6` Contracts (`CP2: 14/18`, `CP4: 7/21`), `38` exec calls, `123,745` tokens | **`86/89 (96.6%)`**, **`6/6` Contracts (`100%`, `CP2: 18/18`, `CP4: 19/21`)**, `38` exec calls, `127,642` tokens | **`+19.1%` accuracy (`+17` tests), `100%` on CP1 & CP2, `+57.1%` on CP4** |
-| **Cursor Auto (`auto`)** | `76/89 (85.4%)`, `4/6` Contracts (`CP2: 13/18`, `CP3: 11/18`), `18` turns, `1.24M` cache read (`205.5k` in / `21.4k` out), `1.47M` total tokens | **`87/89 (97.8%)`**, **`6/6` Contracts (`100%`, `CP2: 18/18`, `CP3: 17/18`)**, **`17` turns**, **`896k` cache read** (**`83.0k` in** / `22.8k` out), **`1.00M` total tokens** | **`+12.4%` accuracy (`+11` tests), `+33.3%` contracts (`4/6 -> 6/6`), `-59.6%` input tokens, `-27.9%` cache read tokens, `-31.8%` total tokens** |
-| **`claude-haiku-5-5`** | `70/89 (78.7%)`, `2/6` Contracts (`CP2: 10/18`, `CP3: 12/18`), `53` turns, `7.03M` cache read (`86.3k` out), `399.1s`, `$0.54` | **`80/89 (89.9%)`**, `2/6` Contracts (**`CP2: 15/18`, `CP3: 17/18`**), `53` turns, **`4.50M` cache read** (`86.2k` out), **`378.2s`**, **`$0.52`** | **`+11.2%` accuracy (`+10` tests), `-36.1%` cache read tokens, `-5.2%` wall time, `-4.3%` cost** |
-| **Cursor Composer (`composer-2.5`)** | `87/89 (97.8%)`, `6/6` Contracts (`CP3: 16/18`), `21` turns, `1.30M` cache read (`73.4k` in / `13.3k` out), `87.6s` | **`89/89 (100.0%)`**, `5/6` Contracts (**`CP1–CP4: 100%`**), `46` turns, `3.25M` cache read (`290.0k` in / `24.6k` out), `204.8s` | **`+2.2%` accuracy (`89/89 = 100.0%` across all 4 checkpoints)** |
-| **`deepseek-v4.1-flash-1017`** | `86/89 (96.6%)`, `6/6` Contracts, `97` turns, `7.68M` cache read (`114.2k` in / `96.3k` out), `828.3s` | **`86/89 (96.6%)`**, **`6/6` Contracts (`100%`, `CP1: 32/32`, `CP2: 18/18`)**, `111` turns, `8.11M` cache read (`113.7k` in / `131.4k` out), `1172.0s` | **`96.6%` accuracy (`86/89`) & `6/6` cross-package contracts (`-0.5%` input tokens)** |
-
-### 2. Enterprise Java Hard Monorepo (`295` `.java` Files, `64,080` LOC, `89` Tests + `6` Cross-Package Contracts)
-
-Evaluated across the same five coding models on a 12-package enterprise Java repository containing `500–640`-line monolithic handlers and `279` decoy classes (zero post-hoc fixups):
-
-| Model | Baseline (No Slicer) | With `codegraph-slicer v0.3.7` | Delta |
-| :--- | :--- | :--- | :--- |
-| **Cursor Composer (`composer-2.5`)** | `64/89 (71.9%)`, `6/6` Contracts, `24` turns, `1.45M` cache read (`231.8k` in / `16.8k` out), `154.9s` | **`89/89 (100.0%)`**, **`6/6` Contracts (`100%`)**, `24` turns, **`1.39M` cache read** (**`127.6k` in** / `15.8k` out), **`135.1s`** | **`+28.1%` accuracy (`+25` tests), `-44.9%` input tokens, `-12.8%` wall time** |
-| **`deepseek-v4.1-flash-1017`** | `30/89 (33.7%)`, `6/6` Contracts (`CP1: 4/32`), `46` turns, `2.48M` cache read (`76.7k` in / `37.2k` out) | **`75/89 (84.3%)`**, **`6/6` Contracts (`100%`, `CP1: 32/32`, `CP4: 21/21`)**, `61` turns, **`2.44M` cache read** (`88.1k` in / `42.4k` out), `346.9s` | **`+50.6%` accuracy (`+45` tests), `+87.5%` on CP1 & `100%` on CP4, `-1.6%` cache read tokens** |
-| **`gpt-6-luna`** | `86/89 (96.6%)`, `6/6` Contracts, `63` exec calls, `143,489` tokens | **`86/89 (96.6%)`**, **`6/6` Contracts (`100%`)**, **`26` exec calls**, **`127,302` tokens** | **`-58.7%` exec calls (`63 -> 26`), `-11.3%` tokens** |
-| **`claude-haiku-5-5`** | `89/89 (100.0%)`, `6/6` Contracts, `58` turns, `6.52M` cache read (`89.0k` out), `408.1s`, `$0.64` | **`89/89 (100.0%)`**, **`6/6` Contracts (`100%`)**, **`49` turns**, **`4.81M` cache read** (**`75.0k` out**), **`337.6s`**, **`$0.42`** | **`-15.5%` turns, `-26.2%` cache read tokens, `-17.3%` wall time, `-34.4%` cost** |
-| **Cursor Auto (`auto`)** | `86/89 (96.6%)`, `6/6` Contracts, `22` turns, `1.70M` cache read (`110.1k` in / `25.0k` out), `1.83M` total tokens, `403.1s` | `75/89 (84.3%)`, **`6/6` Contracts (`100%`, `CP1: 32/32`, `CP4: 21/21`)**, **`16` turns**, **`805k` cache read** (`111.9k` in / **`23.4k` out**), **`940k` total tokens**, **`363.8s`** | **`-27.3%` turns (`22 -> 16`), `-52.6%` cache read tokens, `-48.7%` total tokens, `-9.7%` wall time** |
-
-### 3. Additional Cross-Language Highlights (`Python`, `TypeScript`, `JavaScript`)
-
-- **Enterprise JavaScript Monorepo (`289` `.js` files, `44,213` LOC, `89` tests + `6` contracts):**
-  - **`deepseek-v4.1-flash-1017`:** **`84/89 (94.4%) -> 86/89 (96.6%, +2.2%)`**, **`5/6 -> 6/6` contracts (`100%`)**, **`-20.2%` turns** (`84 -> 67`).
-  - **`gpt-6.1-terra`:** **`70/89 (78.7%) -> 85/89 (95.5%, +16.8%)`**, **`-25.0%` exec calls** (`20 -> 15`).
-  - **`claude-sonnet-5-5`:** `84/89 (94.4%)`, **`6/6` contracts (`100%`)**, **`-21.4%` turns** (`14 -> 11`), **`-44.3%` cache read tokens** (`1.05M -> 582k`), **`-40.9%` cost** (`$0.68 -> $0.40`).
-  - **`gpt-6-luna`:** **`60/89 (67.4%) -> 68/89 (76.4%, +9.0%)`**, **`5/6 -> 6/6` contracts (`100%`)**, **`-17.4%` exec calls** (`23 -> 19`), **`-21.7%` tokens** (`116.3k -> 91.1k`).
-- **Python Multi-File Services & Libraries:**
-  - **`claude-sonnet-5-5` (`dynamic_config_service_api`, `76` tests / `26` CP3 tests):** **`72/76 (94.7%)`** overall (**`13/26 -> 24/26 (+42.3%)`** on CP3 subset), **`-47.8%` turns** (`23 -> 12`), **`-48.7%` cache read tokens** (`972k -> 499k`).
-  - **`gpt-6.1-terra` (`dynamic_config_service_api`, `76` tests / `26` CP3 tests):** **`24/26 -> 26/26 (100.0%)`** on CP3 subset, **`-27.8%` exec calls** (`18 -> 13`), **`-19.2%` tokens** (`91.6k -> 74.1k`).
-  - **`deepseek-v4.1-flash-1017` (Pallets Click, `15` files):** **`4/13 (30.8%) -> 13/13 (100.0%, +69.2%)`**, **`-47.0%` cache read tokens** (`32.4M -> 17.2M`), **`-42.9%` cost**.
-- **TypeScript (`238` `.ts` files, `36k` LOC, `89` tests):**
-  - **`claude-sonnet-5-5`:** **`89/89 (100.0%)`**, **`-50.0%` Bash calls** (`10 -> 5`), **`-11.8%` cache read tokens**.
-  - **`gpt-6.1-terra`:** **`89/89 (100.0%)`**, **`-27.3%` exec calls** (`11 -> 8`), **`-80.4%` tokens** (`57.9k -> 11.3k`).
-  - **`deepseek-v4.1-flash-1017`:** **`89/89 (100.0%)`**, **`-17.1%` turns** (`35 -> 29`), **`-29.3%` cache read tokens** (`2.09M -> 1.48M`).
-
----
-
-## When Something Goes Wrong
-
-### `StaleSnapshotError` (Exit Code `2`)
-`map`, `route`, `slice`, `impact`, and `flow` open the SQLite database read-only and verify that indexed source files have not changed on disk.
-- **If you want current workspace code:** Re-run `codegraph-slicer sync . --db "$GRAPH"`.
-- **If you want to query the pre-edit snapshot without re-syncing:** Pass `--snapshot` (`codegraph-slicer slice --snapshot --db "$GRAPH" ...`).
-
-### `AnchorNotFoundError` (Exit Code `2`)
-When a requested symbol or file anchor cannot be resolved, `codegraph-slicer` returns nearest-match `candidates` in copy-pasteable `path/file.ext:Class.method` format (for example, `src/main/java/com/acme/checkout/CheckoutHandler.java:CheckoutHandler.processOrder`) in `< seconds` even on million-line indices.
-- Copy the exact candidate anchor from the error diagnostic instead of guessing method names.
-- If a class's method names are unknown, pass the class anchor directly (`path/file.ext:ClassName`).
-
-### Output Exceeds `--max-tokens`
-`--max-tokens` bounds the complete printed JSON, Markdown, or XML output (`len(output) // 4 + 1`). When records are omitted to fit the budget, exact omission counts (`<omitted>`) and line ranges (`lines="start-end"`) are reported so you can inspect specific lines or raise `--max-tokens`.
-
-### Small Repositories & Double-Context Tax
-On small repositories with no monoliths (`ScaleRecommendation` reports `bypass_slicer: true` / `mode: "map_then_read"`), reading 2–3 small files directly is faster and cheaper than loading both an XML slice and full files. Follow `bypass_slicer: true` and skip `slice` and `delta`.
-
----
-
-## What's Inside
-
-### CLI Commands
-
-| Command | Purpose |
-| :--- | :--- |
-| **`sync`** | Index a workspace directory or Git `--revision` into SQLite (incremental on re-sync). |
-| **`map`** | Ranked PageRank repository map (`--seed` to focus on a package/path; `--recommend-workflow` for scale/monolith advisory). |
-| **`route`** | Fast (`< 25 ms` warm on 1M-LOC graphs) task prompt router returning `workflow_mode`, `resolved_anchors`, `target_files`, and ranked `slice_targets`. |
-| **`slice`** | Bounded XML/Markdown/JSON context slice combining `<types_and_schemas>`, `<upstream_callers>`, `<downstream_dependencies>`, and `<target_implementations>`. |
-| **`impact`** | Bounded transitive caller reachability (`--max-depth`, `--max-nodes`, `--include-ambiguous`). |
-| **`flow`** | Intraprocedural Python control/data-flow slice (`--variable`, `--line`, `--direction backward|forward`, `--data-only`, `--compact`). |
-| **`delta`** | Base-vs-head snapshot diff reporting modified symbols, added/removed edges, new cycles, complexity drift, and `--forbid-import` violations. |
-
-### Language Support Matrix
-
-| Language | Extensions | Indexed Constructs & Static Resolution | Local `flow` |
-| :--- | :--- | :--- | :--- |
-| **Python** | `.py` | Classes, functions, `async def`, methods, `@property`, PEP 695 `type` aliases, C3 MRO inheritance, Protocol/ABC subtypes, constructor `self.<attr>` state coupling, and top-level file import preambles. | Yes (CFG + def-use). |
-| **Java** | `.java` | Classes, interfaces, enums, records (including compact constructors), nested classes (`Outer.Inner`), constructors, methods, fields, generic type unwrapping (`List<T> -> T`), `this.field.method()` chains, and arity-aware overload resolution. | No (use `slice`). |
-| **TypeScript** | `.ts`, `.tsx` | Classes, interfaces, type aliases, enums, functions, arrow callbacks, methods, `tsconfig.json` `baseUrl`/`paths` aliases, barrel `index.ts` re-exports, and JSX component tags. | No (use `slice`). |
-| **JavaScript** | `.js`, `.jsx`, `.mjs`, `.cjs` | ES modules & CommonJS (`require()`, `module.exports`, `exports.x`, barrel `index.js` spreads), classes, functions, prototype assignments (`Cls.prototype.m`), constructor `this.field` inference, `new ClassName()` `USES_TYPE` edges, and JSDoc `@param`/`@returns`/`@type` annotations. | No (use `slice`). |
-
-See [HELP.md](HELP.md) for complete command schemas and static-analysis limits.
-
----
-
-## Philosophy
-
-- **Deterministic static evidence over brute-force `grep`:** Give the agent exact type schemas, constructor fields, caller snippets, and file import preambles before it edits.
-- **Scale-aware routing from 1k to 1M+ LOC:** Automatically bypass slicing on compact tasks while detecting and slicing monolithic files (`>= 300` lines, `>= 15` definitions, or `CC >= 25`) even in repositories with few files.
-- **Strict token budgets with explicit omission accounting:** Every command respects `--max-tokens` and reports exact counts of omitted records so nothing is silently dropped.
-- **Read-only queries & freshness guarantees:** Only `sync` writes to SQLite. All query commands open the database read-only and verify source freshness unless `--snapshot` is explicitly requested.
-- **Static evidence complements runtime tests:** Call graphs and slices accelerate localization and prevent contract mismatches; test suites verify runtime behavior.
-
-```sh
-uv run pytest -q tests
-```
-
-## License
-
-Copyright 2026 Chris Cholette. Licensed under the Apache License, Version 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Detects metric formula/denominator drift, grain changes, dropped `WHERE` filters, newly introduced unmasked PII columns, circular dbt `ref()` cycles, and forbidden layer dependencies (`staging` referencing `marts`).

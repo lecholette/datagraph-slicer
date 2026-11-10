@@ -1,0 +1,1423 @@
+"""Multi-format static parser & global binder for dbt manifests, SQL ASTs (sqlglot), schema/exposure YAMLs, Cortex Analyst YAMLs, and Snowflake Semantic Views."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from jinja2 import StrictUndefined
+from jinja2.sandbox import SandboxedEnvironment
+import sqlglot
+from sqlglot import exp
+import yaml
+
+
+class DataGraphError(Exception):
+    """Base error for datagraph-slicer."""
+
+
+class DataGraphParseError(DataGraphError):
+    """Raised when a SQL, YAML, or manifest file cannot be parsed."""
+
+
+class AnchorNotFoundError(DataGraphError):
+    """Raised when a requested metric, table, view, or column anchor does not exist."""
+
+    def __init__(self, anchor: str, hints: list[str] | None = None):
+        self.anchor = anchor
+        self.hints = hints or []
+        msg = f"anchor not found: {anchor}"
+        if self.hints:
+            msg += f"\nhint: nearest anchors: {', '.join(self.hints[:6])}"
+        super().__init__(msg)
+
+
+class AmbiguousAnchorError(DataGraphError):
+    """Raised when an unqualified anchor matches multiple distinct nodes."""
+
+    def __init__(self, anchor: str, candidates: list[str]):
+        self.anchor = anchor
+        self.candidates = candidates
+        msg = (
+            f"ambiguous anchor '{anchor}' matches {len(candidates)} nodes: "
+            f"{', '.join(candidates[:8])}"
+        )
+        super().__init__(msg)
+
+
+class InvalidBudgetError(DataGraphError):
+    """Raised when --max-tokens is invalid or too small for required slice metadata."""
+
+
+class StaleSnapshotError(DataGraphError):
+    """Raised when workspace files changed since the last sync."""
+
+
+@dataclass(frozen=True)
+class DataNode:
+    node_id: str
+    kind: str  # 'source' | 'model' | 'cte' | 'column' | 'semantic_view' | 'measure' | 'dimension' | 'exposure' | 'data_test'
+    name: str
+    qualified_name: str
+    domain: str = ""
+    layer: str = ""  # 'source' | 'staging' | 'intermediate' | 'marts' | 'semantic' | 'exposure'
+    file_path: str = ""
+    grain: str = ""
+    primary_key: str = ""
+    formula: str = ""
+    critical_invariant: str = ""
+    data_type: str = ""
+    pii_tag: str = ""
+    unmasked_pii: bool = False
+    sql_text: str = ""
+    filters: tuple[str, ...] = ()
+    joins: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DataEdge:
+    source_id: str  # upstream / producer or parent
+    target_id: str  # downstream / consumer or child
+    kind: str  # 'DEPENDS_ON' | 'JOINS_TO' | 'CONTAINS_CTE' | 'HAS_COLUMN' | 'AGGREGATES_COLUMN' | 'PROJECTS_COLUMN' | 'FILTERS_COLUMN' | 'EXPOSES' | 'DEFINES_MEASURE' | 'DEFINES_DIMENSION' | 'TESTS_DATA'
+    expression: str = ""
+    join_type: str = ""
+    join_condition: str = ""
+    predicate: str = ""
+    line: int = 1
+
+
+@dataclass(frozen=True)
+class VerifiedQuery:
+    query_id: str
+    view_id: str
+    metric_name: str
+    question: str
+    sql_query: str
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    code: str
+    file_path: str
+    node_id: str
+    message: str
+    line: int = 1
+
+
+@dataclass
+class WorkspaceExtraction:
+    project_name: str
+    files: dict[str, tuple[str, str, int]]  # rel_path -> (sha256, kind, loc)
+    nodes: dict[str, DataNode]
+    edges: list[DataEdge]
+    verified_queries: list[VerifiedQuery]
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+
+_JINJA_CONFIG_RE = re.compile(r"\{\{\s*config\((.*?)\)\s*\}\}", re.DOTALL)
+_JINJA_REF_RE = re.compile(
+    r"\{\{\s*ref\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]+)['\"])?\s*\)\s*\}\}"
+)
+_JINJA_SOURCE_RE = re.compile(
+    r"\{\{\s*source\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)\s*\}\}"
+)
+_KV_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*['\"]([^'\"]+)['\"]")
+
+_PII_COLUMN_PATTERNS = re.compile(
+    r"(?:\b|_)(ssn|social_security|tax_id|tin|raw_pan|card_pan|credit_card_number|"
+    r"cardholder_email|personal_email|customer_email|user_email|passport_number|driver_license|bank_account_number)(?:\b|_)",
+    re.IGNORECASE,
+)
+
+_SEMANTIC_VIEW_HEADER_RE = re.compile(
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?SEMANTIC\s+VIEW\s+([A-Za-z0-9_.]+)",
+    re.IGNORECASE,
+)
+_AT_ANNOTATION_RE = re.compile(r"--\s*@([a-zA-Z_]+):\s*(.+)")
+_AT_VQR_RE = re.compile(
+    r'--\s*@verified_query\s+question="([^"]+)"(?:\s+metric="([^"]+)")?\s*\n--\s*(SELECT\s+.+)',
+    re.IGNORECASE,
+)
+
+
+def is_pii_column_name(col_name: str) -> tuple[bool, str]:
+    m = _PII_COLUMN_PATTERNS.search(col_name)
+    if m:
+        return True, m.group(1).lower()
+    return False, ""
+
+
+def classify_formula_additivity(formula: str) -> tuple[str, list[str]]:
+    """Classify measure additivity ('additive', 'semi_additive', 'non_additive') and derive invariants."""
+    try:
+        ast = sqlglot.parse_one(formula, read="snowflake")
+    except Exception:
+        return "unknown", []
+
+    derived_invariants: list[str] = []
+    has_div = isinstance(ast, exp.Div) or any(isinstance(n, exp.Div) for n in ast.walk())
+    aggs = [
+        n
+        for n in ast.walk()
+        if isinstance(n, (exp.AggFunc, exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max))
+    ]
+    has_avg = any(isinstance(n, exp.Avg) for n in aggs)
+    has_distinct = any(
+        isinstance(n, exp.Count) and isinstance(n.this, exp.Distinct) for n in aggs
+    ) or "count(distinct" in formula.lower()
+    has_min_max = any(isinstance(n, (exp.Min, exp.Max)) for n in aggs)
+
+    if has_div and len(aggs) >= 2:
+        derived_invariants.append(
+            f"derived:ratio_of_aggregates:Recompute {formula} at the query grain; never SUM or AVG pre-aggregated ratios."
+        )
+        return "non_additive", derived_invariants
+    if has_distinct:
+        derived_invariants.append(
+            "derived:distinct_count:COUNT(DISTINCT) is non-additive across dimensions; recompute over raw entity keys."
+        )
+        return "non_additive", derived_invariants
+    if has_avg:
+        derived_invariants.append(
+            "derived:average:AVG is non-additive across unequal cohorts; weight by denominator or recompute SUM/COUNT."
+        )
+        return "non_additive", derived_invariants
+    if has_min_max:
+        return "semi_additive", derived_invariants
+    if aggs:
+        return "additive", derived_invariants
+    return "unknown", derived_invariants
+
+
+def normalize_sql_expr_alias_independent(sql_expr: str) -> str:
+    """Normalize a SQL expression or predicate stripping table qualifier prefixes (e.g. a.col -> col)."""
+    try:
+        ast = sqlglot.parse_one(sql_expr, read="snowflake")
+        for col in ast.find_all(exp.Column):
+            col.set("table", None)
+        return ast.sql(dialect="snowflake")
+    except Exception:
+        return " ".join(sql_expr.split())
+
+
+def _render_dbt_sql_sandboxed(
+    sql_text: str,
+    model_name: str = "this_model",
+    project_vars: dict[str, Any] | None = None,
+) -> tuple[str, list[str], list[tuple[str, str]], dict[str, str], str]:
+    """Render dbt SQL using Jinja2 SandboxedEnvironment with regex fallback if opaque macros appear."""
+    cfg: dict[str, str] = {}
+    refs: list[str] = []
+    sources: list[tuple[str, str]] = []
+    p_vars = project_vars or {}
+
+    def _ref(*args: str) -> str:
+        target = args[-1] if args else ""
+        if target and target not in refs:
+            refs.append(target)
+        return target
+
+    def _source(src_name: str, tbl_name: str) -> str:
+        pair = (str(src_name), str(tbl_name))
+        if pair not in sources:
+            sources.append(pair)
+        return f"{src_name}__{tbl_name}"
+
+    def _config(**kwargs: Any) -> str:
+        for k, v in kwargs.items():
+            cfg[str(k)] = str(v) if not isinstance(v, (list, dict)) else json.dumps(v)
+        return ""
+
+    def _var(name: str, default: Any = "") -> Any:
+        return p_vars.get(name, default)
+
+    env = SandboxedEnvironment(undefined=StrictUndefined)
+    try:
+        tmpl = env.from_string(sql_text)
+        rendered = tmpl.render(
+            ref=_ref,
+            source=_source,
+            config=_config,
+            var=_var,
+            is_incremental=lambda: False,
+            this=model_name,
+            target={"name": "static", "schema": "public"},
+        )
+        return rendered.strip(), refs, sources, cfg, "rendered"
+    except Exception:
+        # Fallback regex extraction for opaque Jinja templates
+        for match in _JINJA_CONFIG_RE.finditer(sql_text):
+            for k, v in _KV_RE.findall(match.group(1)):
+                cfg[k] = v
+
+        def _repl_ref(m: re.Match[str]) -> str:
+            t = m.group(2) or m.group(1)
+            if t not in refs:
+                refs.append(t)
+            return t
+
+        def _repl_src(m: re.Match[str]) -> str:
+            s, t = m.group(1), m.group(2)
+            if (s, t) not in sources:
+                sources.append((s, t))
+            return f"{s}__{t}"
+
+        cleaned = _JINJA_CONFIG_RE.sub("", sql_text)
+        cleaned = _JINJA_REF_RE.sub(_repl_ref, cleaned)
+        cleaned = _JINJA_SOURCE_RE.sub(_repl_src, cleaned)
+        cleaned = re.sub(r"\{\{.*?\}\}", "1", cleaned, flags=re.DOTALL)
+        cleaned = re.sub(r"\{%.*?%\}", "", cleaned, flags=re.DOTALL)
+        return cleaned.strip(), refs, sources, cfg, "opaque"
+
+
+def _infer_layer(rel_path: str, schema: str = "", config_schema: str = "") -> str:
+    combined = f"{rel_path} {schema} {config_schema}".lower()
+    if "semantic" in combined or "sv_" in combined:
+        return "semantic"
+    if "staging" in combined or "stg_" in combined:
+        return "staging"
+    if "intermediate" in combined or "int_" in combined:
+        return "intermediate"
+    if "mart" in combined or "fact_" in combined or "dim_" in combined or "base_" in combined:
+        return "marts"
+    return "marts"
+
+
+def _extract_select_ast_details(
+    select_expr: exp.Expression,
+) -> tuple[list[tuple[str, str, list[str], bool]], list[str], list[tuple[str, str, str]], str, bool]:
+    """Extract (projections, where_filters, joins, group_by_grain, has_star) from a SELECT AST."""
+    projections: list[tuple[str, str, list[str], bool]] = []
+    has_star = False
+    for proj in select_expr.expressions:
+        if isinstance(proj, exp.Star) or (isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)):
+            has_star = True
+            projections.append(("*", "*", [], False))
+            continue
+        alias = proj.alias_or_name
+        if not alias:
+            continue
+        expr_sql = (
+            proj.this.sql(dialect="snowflake")
+            if isinstance(proj, exp.Alias)
+            else proj.sql(dialect="snowflake")
+        )
+        referenced_cols: list[str] = []
+        for col in proj.find_all(exp.Column):
+            col_name = col.name
+            if col_name and col_name not in referenced_cols:
+                referenced_cols.append(col_name)
+        is_agg = any(
+            isinstance(node, (exp.AggFunc, exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max))
+            for node in proj.walk()
+        )
+        projections.append((alias, expr_sql, referenced_cols, is_agg))
+
+    where_filters: list[str] = []
+    for clause_key in ("where", "having", "qualify"):
+        clause_node = select_expr.args.get(clause_key)
+        if clause_node is not None and getattr(clause_node, "this", None) is not None:
+            stack = [clause_node.this]
+            clauses: list[exp.Expression] = []
+            while stack:
+                curr = stack.pop()
+                if isinstance(curr, exp.And):
+                    if curr.right is not None:
+                        stack.append(curr.right)
+                    if curr.left is not None:
+                        stack.append(curr.left)
+                else:
+                    clauses.append(curr)
+            for clause in clauses:
+                where_filters.append(clause.sql(dialect="snowflake"))
+
+    joins: list[tuple[str, str, str]] = []
+    for join_node in select_expr.find_all(exp.Join):
+        join_kind = " ".join(p for p in (join_node.side, join_node.kind, "JOIN") if p).strip()
+        target_tbl = join_node.this.sql(dialect="snowflake") if join_node.this else ""
+        on_cond = join_node.args.get("on")
+        on_sql = on_cond.sql(dialect="snowflake") if on_cond is not None else ""
+        joins.append((join_kind, target_tbl, on_sql))
+
+    group_node = select_expr.args.get("group")
+    grain_cols: list[str] = []
+    if isinstance(group_node, exp.Group):
+        for g_expr in group_node.expressions:
+            grain_cols.append(normalize_sql_expr_alias_independent(g_expr.sql(dialect="snowflake")))
+
+    return projections, where_filters, joins, ", ".join(grain_cols), has_star
+
+
+def parse_sql_model_ast(
+    model_id: str,
+    model_name: str,
+    rel_path: str,
+    raw_sql: str,
+    project_name: str,
+    default_grain: str = "",
+    default_pk: str = "",
+    schema_meta: dict[str, Any] | None = None,
+) -> tuple[DataNode, list[DataNode], list[DataEdge], list[str], list[tuple[str, str]], list[Diagnostic]]:
+    """Parse a dbt/SQL model into a model DataNode, CTE/column DataNodes, DataEdges, and Diagnostics."""
+    clean_sql, refs, sources, cfg, ingest_mode = _render_dbt_sql_sandboxed(raw_sql, model_name=model_name)
+    layer = _infer_layer(rel_path, cfg.get("schema", ""), (schema_meta or {}).get("layer", ""))
+
+    grain_source = "unknown"
+    grain = default_grain or cfg.get("grain", "") or (schema_meta or {}).get("grain", "")
+    pk = default_pk or cfg.get("unique_key", "") or (schema_meta or {}).get("primary_key", "")
+    if pk or grain:
+        grain_source = "declared_pk"
+
+    cte_nodes: list[DataNode] = []
+    col_nodes: list[DataNode] = []
+    edges: list[DataEdge] = []
+    diagnostics: list[Diagnostic] = []
+    all_filters: list[str] = []
+    all_joins: list[str] = []
+    cte_columns_map: dict[str, list[tuple[str, str, list[str], bool]]] = {}
+
+    if ingest_mode == "opaque":
+        diagnostics.append(
+            Diagnostic(
+                code="jinja_opaque",
+                file_path=rel_path,
+                node_id=model_id,
+                message=f"Model {model_name} uses unresolvable Jinja macros; extracted fallback regex lineage.",
+            )
+        )
+
+    try:
+        parsed = sqlglot.parse_one(clean_sql, read="snowflake")
+    except Exception as exc:
+        parsed = None
+        diagnostics.append(
+            Diagnostic(
+                code="sql_parse_error",
+                file_path=rel_path,
+                node_id=model_id,
+                message=str(exc),
+            )
+        )
+
+    if parsed is not None:
+        for cte in parsed.find_all(exp.CTE):
+            cte_name = cte.alias_or_name
+            if not cte_name:
+                continue
+            cte_id = f"cte:{model_name}.{cte_name}"
+            cte_select = cte.this if isinstance(cte.this, exp.Select) else cte.this.find(exp.Select)
+            if not isinstance(cte_select, exp.Select):
+                continue
+            projs, w_filters, j_list, g_grain, has_star = _extract_select_ast_details(cte_select)
+            # Expand SELECT * from earlier CTEs in the same model (e.g. unioned_ledger)
+            expanded_projs: list[tuple[str, str, list[str], bool]] = []
+            for alias, expr_sql, ref_cols, is_agg in projs:
+                if alias == "*":
+                    for tbl_node in cte.this.find_all(exp.Table):
+                        t_name = tbl_node.name.lower()
+                        if t_name in cte_columns_map:
+                            for p_alias, p_expr, p_refs, p_agg in cte_columns_map[t_name]:
+                                if not any(x[0] == p_alias for x in expanded_projs):
+                                    expanded_projs.append((p_alias, p_expr, p_refs, p_agg))
+                else:
+                    expanded_projs.append((alias, expr_sql, ref_cols, is_agg))
+            cte_columns_map[cte_name.lower()] = expanded_projs
+
+            for wf in w_filters:
+                if wf not in all_filters:
+                    all_filters.append(wf)
+            join_strs = [f"{jk} {jt} ON {jc}".strip() for jk, jt, jc in j_list]
+            for js in join_strs:
+                if js not in all_joins:
+                    all_joins.append(js)
+
+            norm_preds = sorted(normalize_sql_expr_alias_independent(wf) for wf in w_filters)
+            cte_fp = hashlib.sha256(
+                json.dumps({"preds": norm_preds, "grain": g_grain}, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:16]
+
+            cte_node = DataNode(
+                node_id=cte_id,
+                kind="cte",
+                name=cte_name,
+                qualified_name=f"{model_name}.{cte_name}",
+                layer=layer,
+                file_path=rel_path,
+                grain=g_grain,
+                sql_text=cte.this.sql(dialect="snowflake"),
+                filters=tuple(w_filters),
+                joins=tuple(join_strs),
+                metadata={
+                    "parent_model": model_id,
+                    "projections": expanded_projs,
+                    "has_star": has_star,
+                    "fp_rows": cte_fp,
+                },
+            )
+            cte_nodes.append(cte_node)
+            edges.append(
+                DataEdge(
+                    source_id=cte_id,
+                    target_id=model_id,
+                    kind="CONTAINS_CTE",
+                    predicate="; ".join(w_filters),
+                    join_condition="; ".join(join_strs),
+                )
+            )
+            for jk, jt, jc in j_list:
+                edges.append(
+                    DataEdge(
+                        source_id=cte_id,
+                        target_id=f"table_ref:{jt.split()[0]}",
+                        kind="JOINS_TO",
+                        join_type=jk,
+                        join_condition=jc,
+                    )
+                )
+
+        top_select = parsed if isinstance(parsed, exp.Select) else parsed.find(exp.Select)
+        if isinstance(top_select, exp.Select):
+            projs, w_filters, j_list, g_grain, has_star = _extract_select_ast_details(top_select)
+            if not grain and g_grain:
+                grain = g_grain
+                grain_source = "group_by"
+            for wf in w_filters:
+                if wf not in all_filters:
+                    all_filters.append(wf)
+            for jk, jt, jc in j_list:
+                js = f"{jk} {jt} ON {jc}".strip()
+                if js not in all_joins:
+                    all_joins.append(js)
+
+            # Expand SELECT * if top-level SELECT reads from a local CTE, and resolve CTE pass-throughs
+            final_projs: list[tuple[str, str, list[str], bool]] = []
+            for alias, expr_sql, ref_cols, is_agg in projs:
+                if alias == "*":
+                    for tbl_node in top_select.find_all(exp.Table):
+                        t_name = tbl_node.name.lower()
+                        if t_name in cte_columns_map:
+                            for p_alias, p_expr, p_refs, p_agg in cte_columns_map[t_name]:
+                                if not any(x[0] == p_alias for x in final_projs):
+                                    final_projs.append((p_alias, p_expr, p_refs, p_agg))
+                else:
+                    resolved_expr = expr_sql
+                    resolved_refs = list(ref_cols)
+                    resolved_agg = is_agg
+                    if expr_sql.split(".")[-1].lower() == alias.lower():
+                        for cte_projs in reversed(list(cte_columns_map.values())):
+                            matched = next(
+                                (cp for cp in cte_projs if cp[0].lower() == alias.lower()),
+                                None,
+                            )
+                            if matched and matched[1].split(".")[-1].lower() != alias.lower():
+                                resolved_expr = matched[1]
+                                for r_c in matched[2]:
+                                    if r_c not in resolved_refs:
+                                        resolved_refs.append(r_c)
+                                resolved_agg = resolved_agg or matched[3]
+                                break
+                    final_projs.append((alias, resolved_expr, resolved_refs, resolved_agg))
+
+            cols_meta = (schema_meta or {}).get("columns_meta", {})
+            for alias, expr_sql, ref_cols, is_agg in final_projs:
+                if alias == "*":
+                    continue
+                col_id = f"col:{model_name}.{alias}"
+                c_meta = cols_meta.get(alias, {}) if isinstance(cols_meta, dict) else {}
+                declared_pii = bool((c_meta.get("meta") or {}).get("pii"))
+                mask_policy = str((c_meta.get("meta") or {}).get("masking_policy") or "")
+                is_pii, pii_tag = is_pii_column_name(alias)
+                if not is_pii:
+                    for rc in ref_cols:
+                        rc_pii, rc_tag = is_pii_column_name(rc)
+                        if rc_pii:
+                            is_pii = True
+                            pii_tag = rc_tag
+                            break
+                if declared_pii and not is_pii:
+                    is_pii = True
+                    pii_tag = str((c_meta.get("meta") or {}).get("pii_type") or "declared_pii")
+                is_masked = bool(
+                    mask_policy
+                    or "mask" in expr_sql.lower()
+                    or "sha2" in expr_sql.lower()
+                    or "md5" in expr_sql.lower()
+                    or "hash" in expr_sql.lower()
+                )
+                norm_expr = normalize_sql_expr_alias_independent(expr_sql)
+                col_fp = hashlib.sha256(
+                    f"{norm_expr}|{is_agg}".encode("utf-8")
+                ).hexdigest()[:16]
+
+                col_node = DataNode(
+                    node_id=col_id,
+                    kind="column",
+                    name=alias,
+                    qualified_name=f"{model_name}.{alias}",
+                    layer=layer,
+                    file_path=rel_path,
+                    formula=expr_sql,
+                    data_type=str(c_meta.get("data_type", "")),
+                    pii_tag=pii_tag if is_pii else "",
+                    unmasked_pii=bool(is_pii and not is_masked),
+                    filters=tuple(all_filters),
+                    joins=tuple(all_joins),
+                    metadata={
+                        "parent_model": model_id,
+                        "referenced_columns": ref_cols,
+                        "is_agg": is_agg,
+                        "expr_norm": norm_expr,
+                        "local_hash": col_fp,
+                        "masking_policy": mask_policy,
+                    },
+                )
+                col_nodes.append(col_node)
+                edges.append(
+                    DataEdge(
+                        source_id=model_id,
+                        target_id=col_id,
+                        kind="HAS_COLUMN",
+                        expression=expr_sql,
+                        predicate="; ".join(all_filters),
+                    )
+                )
+                for src_col in ref_cols:
+                    edges.append(
+                        DataEdge(
+                            source_id=f"col_ref:{src_col}",
+                            target_id=col_id,
+                            kind="AGGREGATES_COLUMN" if is_agg else "PROJECTS_COLUMN",
+                            expression=expr_sql,
+                            predicate="; ".join(all_filters),
+                        )
+                    )
+
+    norm_all_preds = sorted(normalize_sql_expr_alias_independent(wf) for wf in all_filters)
+    model_fp_rows = hashlib.sha256(
+        json.dumps({"preds": norm_all_preds, "grain": grain}, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+
+    meta_out = dict(schema_meta or {})
+    meta_out["ingest_mode"] = ingest_mode
+    meta_out["grain_source"] = grain_source
+    meta_out["fp_rows"] = model_fp_rows
+    meta_out["norm_filters"] = norm_all_preds
+
+    model_node = DataNode(
+        node_id=model_id,
+        kind="model",
+        name=model_name,
+        qualified_name=f"{project_name}.{model_name}",
+        layer=layer,
+        file_path=rel_path,
+        grain=grain,
+        primary_key=pk,
+        sql_text=raw_sql,
+        filters=tuple(all_filters),
+        joins=tuple(all_joins),
+        metadata=meta_out,
+    )
+    return model_node, [*cte_nodes, *col_nodes], edges, refs, sources, diagnostics
+
+
+def _split_top_level_commas(section_body: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_quote = False
+    i = 0
+    while i < len(section_body):
+        ch = section_body[i]
+        if ch == "'" and (i == 0 or section_body[i - 1] != "\\"):
+            in_quote = not in_quote
+            buf.append(ch)
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                item = "".join(buf).strip()
+                if item:
+                    items.append(item)
+                buf = []
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _extract_balanced_block(text: str, keyword: str) -> str:
+    pattern = re.compile(rf"\b{keyword}\s*\(", re.IGNORECASE)
+    m = pattern.search(text)
+    if not m:
+        return ""
+    start = m.end()
+    depth = 1
+    in_quote = False
+    i = start
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if ch == "'" and (i == 0 or text[i - 1] != "\\"):
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[start:i]
+        i += 1
+    return text[start:]
+
+
+def parse_semantic_view_sql(
+    rel_path: str,
+    raw_sql: str,
+) -> tuple[DataNode | None, list[DataNode], list[DataEdge], list[VerifiedQuery]]:
+    """Parse a Snowflake CREATE SEMANTIC VIEW .sql file into nodes, edges, and verified queries."""
+    header_match = _SEMANTIC_VIEW_HEADER_RE.search(raw_sql)
+    if not header_match:
+        return None, [], [], []
+
+    view_name = header_match.group(1).split(".")[-1]
+    view_id = f"semantic_view:{view_name}"
+
+    annotations: dict[str, list[str]] = {}
+    for k, v in _AT_ANNOTATION_RE.findall(raw_sql):
+        annotations.setdefault(k.lower(), []).append(v.strip())
+
+    domain = (annotations.get("domain") or ["general"])[0]
+    grain = (annotations.get("grain") or [""])[0]
+
+    upstream_tables: list[tuple[str, str]] = []
+    for up_spec in annotations.get("upstream_table", []):
+        m_up = re.match(r"([A-Za-z0-9_.]+)(?:\s*\(key:\s*([^)]+)\))?", up_spec)
+        if m_up:
+            upstream_tables.append((m_up.group(1).split(".")[-1], (m_up.group(2) or "").strip()))
+
+    tables_block = _extract_balanced_block(raw_sql, "TABLES")
+    for entry in _split_top_level_commas(tables_block):
+        m_tbl = re.search(
+            r"([A-Za-z0-9_]+)\s+AS\s+([A-Za-z0-9_.]+)(?:.*?PRIMARY\s+KEY\s*\(([^)]+)\))?",
+            entry,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_tbl:
+            _, full_tbl, pk_cols = m_tbl.group(1), m_tbl.group(2), (m_tbl.group(3) or "").strip()
+            short_tbl = full_tbl.split(".")[-1]
+            if not any(t == short_tbl for t, _ in upstream_tables):
+                upstream_tables.append((short_tbl, pk_cols))
+            if not grain and pk_cols:
+                grain = pk_cols
+
+    child_nodes: list[DataNode] = []
+    edges: list[DataEdge] = []
+
+    for tbl_name, pk_cols in upstream_tables:
+        edges.append(
+            DataEdge(
+                source_id=f"model:{tbl_name}",
+                target_id=view_id,
+                kind="DEPENDS_ON",
+                join_condition=pk_cols,
+            )
+        )
+
+    dims_block = _extract_balanced_block(raw_sql, "DIMENSIONS")
+    dim_names: list[str] = []
+    for entry in _split_top_level_commas(dims_block):
+        m_dim = re.search(
+            r"([A-Za-z0-9_.]+)\s+AS\s+(.+?)(?=\s+WITH\s+SYNONYMS|\s+COMMENT\s*=|$)",
+            entry,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not m_dim:
+            continue
+        raw_dim_name = m_dim.group(1).split(".")[-1].strip()
+        dim_expr = m_dim.group(2).strip()
+        dim_names.append(raw_dim_name)
+        comment_m = re.search(r"COMMENT\s*=\s*'([^']*)'", entry, re.IGNORECASE)
+        comment = comment_m.group(1) if comment_m else ""
+        dim_id = f"dimension:{view_name}.{raw_dim_name}"
+        child_nodes.append(
+            DataNode(
+                node_id=dim_id,
+                kind="dimension",
+                name=raw_dim_name,
+                qualified_name=f"{view_name}.{raw_dim_name}",
+                domain=domain,
+                layer="semantic",
+                file_path=rel_path,
+                grain=grain,
+                formula=dim_expr,
+                metadata={"comment": comment, "view_name": view_name},
+            )
+        )
+        edges.append(
+            DataEdge(
+                source_id=view_id,
+                target_id=dim_id,
+                kind="DEFINES_DIMENSION",
+                expression=dim_expr,
+            )
+        )
+
+    metrics_block = _extract_balanced_block(raw_sql, "METRICS")
+    for entry in _split_top_level_commas(metrics_block):
+        m_met = re.search(
+            r"([A-Za-z0-9_.]+)\s+AS\s+(.+?)(?=\s+WITH\s+SYNONYMS|\s+COMMENT\s*=|$)",
+            entry,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not m_met:
+            continue
+        metric_name = m_met.group(1).split(".")[-1].strip()
+        formula = " ".join(m_met.group(2).strip().split())
+        comment_m = re.search(r"COMMENT\s*=\s*'([^']*)'", entry, re.IGNORECASE)
+        comment = comment_m.group(1) if comment_m else ""
+        invariant = ""
+        if "CRITICAL INVARIANT:" in comment:
+            invariant = comment.split("CRITICAL INVARIANT:", 1)[1].strip()
+        elif comment:
+            invariant = comment
+
+        syn_m = re.search(r"WITH\s+SYNONYMS\s*=\s*\(([^)]+)\)", entry, re.IGNORECASE)
+        synonyms = [s.strip().strip("'\"") for s in syn_m.group(1).split(",")] if syn_m else []
+
+        measure_grain = grain
+        if dim_names and ("report_month" in dim_names and "hierarchy" in dim_names):
+            measure_grain = "report_month, hierarchy"
+        elif dim_names and not measure_grain:
+            measure_grain = ", ".join(dim_names[:2])
+
+        additivity, derived_invs = classify_formula_additivity(formula)
+        formula_norm = normalize_sql_expr_alias_independent(formula)
+
+        measure_id = f"measure:{view_name}.{metric_name}"
+        is_pii, pii_tag = is_pii_column_name(metric_name)
+        child_nodes.append(
+            DataNode(
+                node_id=measure_id,
+                kind="measure",
+                name=metric_name,
+                qualified_name=f"{view_name}.{metric_name}",
+                domain=domain,
+                layer="semantic",
+                file_path=rel_path,
+                grain=measure_grain,
+                formula=formula,
+                critical_invariant=invariant,
+                pii_tag=pii_tag if is_pii else "",
+                sql_text=entry.strip(),
+                metadata={
+                    "view_name": view_name,
+                    "view_id": view_id,
+                    "comment": comment,
+                    "synonyms": synonyms,
+                    "additivity": additivity,
+                    "derived_invariants": derived_invs,
+                    "formula_norm": formula_norm,
+                    "upstream_tables": [
+                        {"table": t, "key": k} for t, k in upstream_tables
+                    ],
+                    "view_grain": grain,
+                },
+            )
+        )
+        edges.append(
+            DataEdge(
+                source_id=view_id,
+                target_id=measure_id,
+                kind="DEFINES_MEASURE",
+                expression=formula,
+            )
+        )
+        try:
+            f_ast = sqlglot.parse_one(formula, read="snowflake")
+            for col in f_ast.find_all(exp.Column):
+                if col.name:
+                    edges.append(
+                        DataEdge(
+                            source_id=f"col_ref:{col.name}",
+                            target_id=measure_id,
+                            kind="AGGREGATES_COLUMN",
+                            expression=formula,
+                        )
+                    )
+        except Exception:
+            pass
+
+    vqrs: list[VerifiedQuery] = []
+    for idx, v_match in enumerate(_AT_VQR_RE.finditer(raw_sql)):
+        question = v_match.group(1).strip()
+        v_metric = (v_match.group(2) or "").strip()
+        v_sql = v_match.group(3).strip()
+        vqrs.append(
+            VerifiedQuery(
+                query_id=f"vqr:{view_name}:{idx}",
+                view_id=view_id,
+                metric_name=v_metric,
+                question=question,
+                sql_query=v_sql,
+            )
+        )
+
+    view_node = DataNode(
+        node_id=view_id,
+        kind="semantic_view",
+        name=view_name,
+        qualified_name=view_name,
+        domain=domain,
+        layer="semantic",
+        file_path=rel_path,
+        grain=grain,
+        sql_text=raw_sql,
+        metadata={
+            "upstream_tables": [{"table": t, "key": k} for t, k in upstream_tables],
+            "dimensions": dim_names,
+        },
+    )
+    return view_node, child_nodes, edges, vqrs
+
+
+def parse_cortex_semantic_yaml(
+    rel_path: str | Path,
+    doc: dict[str, Any] | str | None = None,
+) -> tuple[DataNode | None, list[DataNode], list[DataEdge], list[VerifiedQuery]]:
+    """Parse a Snowflake Cortex Analyst semantic model YAML file."""
+    if isinstance(rel_path, Path) or (isinstance(doc, str) and Path(str(rel_path)).is_file()):
+        path_obj = Path(rel_path)
+        rel_str = str(doc) if isinstance(doc, str) else path_obj.name
+        loaded = yaml.safe_load(path_obj.read_text(encoding="utf-8"))
+        doc_dict = loaded if isinstance(loaded, dict) else {}
+    else:
+        rel_str = str(rel_path)
+        doc_dict = doc if isinstance(doc, dict) else {}
+
+    tables = doc_dict.get("tables")
+    if not isinstance(tables, list) or not tables:
+        return None, [], [], []
+    if not any(isinstance(t, dict) and t.get("base_table") for t in tables):
+        return None, [], [], []
+
+    view_name = str(doc_dict.get("name") or Path(rel_str).stem)
+    view_id = f"semantic_view:{view_name}"
+    domain = str(doc_dict.get("domain") or "general")
+
+    upstream_tables: list[tuple[str, str]] = []
+    dim_names: list[str] = []
+    child_nodes: list[DataNode] = []
+    edges: list[DataEdge] = []
+    grains: list[str] = []
+
+    for tbl in tables:
+        if not isinstance(tbl, dict):
+            continue
+        base_tbl = tbl.get("base_table")
+        if isinstance(base_tbl, dict):
+            t_name = str(base_tbl.get("table") or "")
+        else:
+            t_name = str(base_tbl or "").split(".")[-1]
+        pk_cols = ", ".join((tbl.get("primary_key") or {}).get("columns", []))
+        if pk_cols and pk_cols not in grains:
+            grains.append(pk_cols)
+        if t_name:
+            upstream_tables.append((t_name, pk_cols))
+            edges.append(
+                DataEdge(
+                    source_id=f"model:{t_name}",
+                    target_id=view_id,
+                    kind="DEPENDS_ON",
+                    join_condition=pk_cols,
+                )
+            )
+        for dim in [*(tbl.get("dimensions") or []), *(tbl.get("time_dimensions") or [])]:
+            if not isinstance(dim, dict):
+                continue
+            d_name = str(dim.get("name", ""))
+            d_expr = str(dim.get("expr", d_name))
+            dim_names.append(d_name)
+            dim_id = f"dimension:{view_name}.{d_name}"
+            child_nodes.append(
+                DataNode(
+                    node_id=dim_id,
+                    kind="dimension",
+                    name=d_name,
+                    qualified_name=f"{view_name}.{d_name}",
+                    domain=domain,
+                    layer="semantic",
+                    file_path=rel_str,
+                    grain=", ".join(grains),
+                    formula=d_expr,
+                    data_type=str(dim.get("data_type", "")),
+                    metadata={"view_name": view_name, "synonyms": dim.get("synonyms", [])},
+                )
+            )
+            edges.append(
+                DataEdge(source_id=view_id, target_id=dim_id, kind="DEFINES_DIMENSION", expression=d_expr)
+            )
+
+        for met in [*(tbl.get("metrics") or []), *(tbl.get("measures") or [])]:
+            if not isinstance(met, dict):
+                continue
+            m_name = str(met.get("name", ""))
+            m_expr = " ".join(str(met.get("expr", "")).split())
+            desc = str(met.get("description", ""))
+            inv = desc.split("CRITICAL INVARIANT:", 1)[1].strip() if "CRITICAL INVARIANT:" in desc else desc
+            additivity, derived_invs = classify_formula_additivity(m_expr)
+            measure_id = f"measure:{view_name}.{m_name}"
+            child_nodes.append(
+                DataNode(
+                    node_id=measure_id,
+                    kind="measure",
+                    name=m_name,
+                    qualified_name=f"{view_name}.{m_name}",
+                    domain=domain,
+                    layer="semantic",
+                    file_path=rel_str,
+                    grain=", ".join(grains) or ", ".join(dim_names[:2]),
+                    formula=m_expr,
+                    critical_invariant=inv,
+                    metadata={
+                        "view_name": view_name,
+                        "view_id": view_id,
+                        "synonyms": met.get("synonyms", []),
+                        "additivity": additivity,
+                        "derived_invariants": derived_invs,
+                        "formula_norm": normalize_sql_expr_alias_independent(m_expr),
+                        "upstream_tables": [{"table": t, "key": k} for t, k in upstream_tables],
+                        "view_grain": ", ".join(grains),
+                    },
+                )
+            )
+            edges.append(
+                DataEdge(source_id=view_id, target_id=measure_id, kind="DEFINES_MEASURE", expression=m_expr)
+            )
+
+    vqrs: list[VerifiedQuery] = []
+    for idx, vq in enumerate(doc_dict.get("verified_queries") or []):
+        if isinstance(vq, dict) and (vq.get("question") or vq.get("name")) and vq.get("sql"):
+            q_text = str(vq.get("question") or vq.get("name"))
+            vqrs.append(
+                VerifiedQuery(
+                    query_id=f"vqr:{view_name}:{idx}",
+                    view_id=view_id,
+                    metric_name=str(vq.get("metric", "")),
+                    question=q_text,
+                    sql_query=str(vq["sql"]),
+                )
+            )
+
+    view_node = DataNode(
+        node_id=view_id,
+        kind="semantic_view",
+        name=view_name,
+        qualified_name=view_name,
+        domain=domain,
+        layer="semantic",
+        file_path=rel_str,
+        grain=", ".join(grains),
+        sql_text=yaml.safe_dump(doc_dict),
+        metadata={
+            "upstream_tables": [{"table": t, "key": k} for t, k in upstream_tables],
+            "dimensions": dim_names,
+        },
+    )
+    return view_node, child_nodes, edges, vqrs
+
+
+def extract_workspace(
+    root: Path,
+    file_blobs: dict[str, bytes] | None = None,
+) -> WorkspaceExtraction:
+    """Extract and globally bind the full DataGraph from a workspace directory or git revision blob map."""
+    if file_blobs is None:
+        file_blobs = {}
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root).as_posix()
+            if any(
+                part.startswith(".") or part in {".venv", "venv", "__pycache__", "node_modules", "dbt_packages"}
+                for part in Path(rel).parts
+            ):
+                continue
+            if rel.endswith((".sql", ".yml", ".yaml", "manifest.json")):
+                file_blobs[rel] = p.read_bytes()
+
+    files_meta: dict[str, tuple[str, str, int]] = {}
+    for rel, raw_bytes in sorted(file_blobs.items()):
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        loc = raw_bytes.count(b"\n") + (1 if raw_bytes and not raw_bytes.endswith(b"\n") else 0)
+        ext = Path(rel).suffix.lstrip(".")
+        files_meta[rel] = (sha, ext, loc)
+
+    project_name = "dbt_warehouse"
+    if "dbt_project.yml" in file_blobs:
+        try:
+            proj_cfg = yaml.safe_load(file_blobs["dbt_project.yml"].decode("utf-8")) or {}
+            if isinstance(proj_cfg, dict) and proj_cfg.get("name"):
+                project_name = str(proj_cfg["name"])
+        except Exception:
+            pass
+
+    nodes: dict[str, DataNode] = {}
+    edges: list[DataEdge] = []
+    verified_queries: list[VerifiedQuery] = []
+    diagnostics: list[Diagnostic] = []
+    schema_models_meta: dict[str, dict[str, Any]] = {}
+
+    # 1. Parse YAML files (schema.yml, exposures.yml, Cortex Analyst semantic YAML)
+    for rel, raw_bytes in sorted(file_blobs.items()):
+        if not rel.endswith((".yml", ".yaml")) or rel == "dbt_project.yml":
+            continue
+        try:
+            doc = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+
+        # Check if Cortex Analyst semantic model YAML
+        c_view, c_children, c_edges, c_vqrs = parse_cortex_semantic_yaml(rel, doc)
+        if c_view is not None:
+            nodes[c_view.node_id] = c_view
+            for cn in c_children:
+                nodes[cn.node_id] = cn
+            edges.extend(c_edges)
+            verified_queries.extend(c_vqrs)
+            continue
+
+        for src in doc.get("sources", []) or []:
+            src_name = str(src.get("name", ""))
+            for tbl in src.get("tables", []) or []:
+                tbl_name = str(tbl.get("name", ""))
+                sid = f"source:{src_name}.{tbl_name}"
+                nodes[sid] = DataNode(
+                    node_id=sid,
+                    kind="source",
+                    name=tbl_name,
+                    qualified_name=f"{src_name}.{tbl_name}",
+                    layer="source",
+                    file_path=rel,
+                    metadata={"description": tbl.get("description", ""), "source_name": src_name},
+                )
+
+        for mdl in doc.get("models", []) or []:
+            m_name = str(mdl.get("name", ""))
+            meta = dict(mdl.get("meta") or {})
+            cols_meta = {}
+            unique_cols: list[str] = []
+            for col in mdl.get("columns", []) or []:
+                c_name = str(col.get("name", ""))
+                cols_meta[c_name] = col
+                tests = col.get("tests") or col.get("data_tests") or []
+                for t in tests:
+                    t_name = str(t if isinstance(t, str) else next(iter(t.keys()), ""))
+                    if t_name == "unique":
+                        unique_cols.append(c_name)
+                    test_id = f"test:{m_name}.{c_name}.{t_name}"
+                    nodes[test_id] = DataNode(
+                        node_id=test_id,
+                        kind="data_test",
+                        name=f"{t_name}_{m_name}_{c_name}",
+                        qualified_name=f"{m_name}.{c_name}.{t_name}",
+                        layer="test",
+                        file_path=rel,
+                    )
+                    edges.append(
+                        DataEdge(source_id=f"model:{m_name}", target_id=test_id, kind="TESTS_DATA")
+                    )
+            if not meta.get("grain") and unique_cols:
+                meta["grain"] = ", ".join(unique_cols)
+            meta["columns_meta"] = cols_meta
+            meta["description"] = mdl.get("description", "")
+            meta["file_path"] = rel
+            schema_models_meta[m_name] = meta
+
+        for exp_item in doc.get("exposures", []) or []:
+            exp_name = str(exp_item.get("name", "")).strip()
+            exp_type = str(exp_item.get("type", "dashboard")).strip()
+            exp_id = f"exposure:{exp_name}"
+            nodes[exp_id] = DataNode(
+                node_id=exp_id,
+                kind="exposure",
+                name=exp_name,
+                qualified_name=exp_name,
+                layer="exposure",
+                file_path=rel,
+                metadata={
+                    "exposure_type": exp_type,
+                    "description": exp_item.get("description", ""),
+                    "owner": exp_item.get("owner", {}),
+                },
+            )
+            for dep in exp_item.get("depends_on", []) or []:
+                m_ref = re.search(r"ref\(\s*['\"]([^'\"]+)['\"]\s*\)", str(dep))
+                dep_name = m_ref.group(1) if m_ref else str(dep).split(".")[-1]
+                src_id = (
+                    f"semantic_view:{dep_name}"
+                    if dep_name.upper().startswith("SV_")
+                    else f"model:{dep_name}"
+                )
+                edges.append(DataEdge(source_id=src_id, target_id=exp_id, kind="EXPOSES"))
+
+    # 2. Parse manifest.json if present
+    manifest_models: dict[str, dict[str, Any]] = {}
+    for rel, raw_bytes in sorted(file_blobs.items()):
+        if not rel.endswith("manifest.json"):
+            continue
+        try:
+            manifest = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:
+            continue
+        if isinstance(manifest.get("metadata"), dict) and manifest["metadata"].get("project_name"):
+            project_name = str(manifest["metadata"]["project_name"])
+        for _, s_obj in (manifest.get("sources") or {}).items():
+            s_name = str(s_obj.get("source_name", ""))
+            t_name = str(s_obj.get("name", ""))
+            sid = f"source:{s_name}.{t_name}"
+            if sid not in nodes:
+                nodes[sid] = DataNode(
+                    node_id=sid,
+                    kind="source",
+                    name=t_name,
+                    qualified_name=f"{s_name}.{t_name}",
+                    layer="source",
+                    file_path=rel,
+                    metadata={"source_name": s_name},
+                )
+        for _, n_obj in (manifest.get("nodes") or {}).items():
+            if n_obj.get("resource_type") == "model":
+                m_name = str(n_obj.get("name", ""))
+                manifest_models[m_name] = n_obj
+        for _, e_obj in (manifest.get("exposures") or {}).items():
+            exp_name = str(e_obj.get("name", "")).strip()
+            exp_id = f"exposure:{exp_name}"
+            if exp_id not in nodes:
+                nodes[exp_id] = DataNode(
+                    node_id=exp_id,
+                    kind="exposure",
+                    name=exp_name,
+                    qualified_name=exp_name,
+                    layer="exposure",
+                    file_path=rel,
+                    metadata={"exposure_type": e_obj.get("type", "dashboard")},
+                )
+                for dep_node in (e_obj.get("depends_on") or {}).get("nodes", []):
+                    dep_leaf = str(dep_node).split(".")[-1]
+                    src_id = (
+                        f"semantic_view:{dep_leaf}"
+                        if dep_leaf.upper().startswith("SV_")
+                        else f"model:{dep_leaf}"
+                    )
+                    edges.append(DataEdge(source_id=src_id, target_id=exp_id, kind="EXPOSES"))
+
+    # 3. Parse SQL files (Semantic Views + dbt SQL models)
+    name_lookup: dict[str, str] = {}
+
+    for rel, raw_bytes in sorted(file_blobs.items()):
+        if not rel.endswith(".sql"):
+            continue
+        raw_sql = raw_bytes.decode("utf-8", errors="replace")
+        if _SEMANTIC_VIEW_HEADER_RE.search(raw_sql):
+            v_node, child_nodes, v_edges, vqrs = parse_semantic_view_sql(rel, raw_sql)
+            if v_node is not None:
+                nodes[v_node.node_id] = v_node
+                name_lookup[v_node.name.lower()] = v_node.node_id
+                for cn in child_nodes:
+                    nodes[cn.node_id] = cn
+                edges.extend(v_edges)
+                verified_queries.extend(vqrs)
+            continue
+
+        stem = Path(rel).stem
+        canonical_name = stem
+        for candidate in [*schema_models_meta.keys(), *manifest_models.keys()]:
+            if candidate.lower() == stem.lower():
+                canonical_name = candidate
+                break
+
+        m_meta = dict(schema_models_meta.get(canonical_name, {}))
+        man_obj = manifest_models.get(canonical_name, {})
+        if man_obj:
+            man_cfg = man_obj.get("config") or {}
+            man_meta = man_obj.get("meta") or {}
+            if not m_meta.get("grain"):
+                m_meta["grain"] = man_meta.get("grain") or man_cfg.get("grain") or ""
+            if not m_meta.get("primary_key"):
+                m_meta["primary_key"] = man_meta.get("primary_key") or man_cfg.get("unique_key") or ""
+
+        model_id = f"model:{canonical_name}"
+        m_node, sub_nodes, m_edges, refs, sources, diags = parse_sql_model_ast(
+            model_id=model_id,
+            model_name=canonical_name,
+            rel_path=rel,
+            raw_sql=raw_sql,
+            project_name=project_name,
+            default_grain=str(m_meta.get("grain", "")),
+            default_pk=str(m_meta.get("primary_key", "")),
+            schema_meta=m_meta,
+        )
+        nodes[model_id] = m_node
+        name_lookup[canonical_name.lower()] = model_id
+        for sn in sub_nodes:
+            nodes[sn.node_id] = sn
+        edges.extend(m_edges)
+        diagnostics.extend(diags)
+
+        for ref_target in refs:
+            edges.append(
+                DataEdge(
+                    source_id=f"model_ref:{ref_target}",
+                    target_id=model_id,
+                    kind="DEPENDS_ON",
+                )
+            )
+        for src_pkg, src_tbl in sources:
+            src_id = f"source:{src_pkg}.{src_tbl}"
+            if src_id not in nodes:
+                nodes[src_id] = DataNode(
+                    node_id=src_id,
+                    kind="source",
+                    name=src_tbl,
+                    qualified_name=f"{src_pkg}.{src_tbl}",
+                    layer="source",
+                    file_path=rel,
+                    metadata={"source_name": src_pkg},
+                )
+            edges.append(
+                DataEdge(
+                    source_id=src_id,
+                    target_id=model_id,
+                    kind="DEPENDS_ON",
+                )
+            )
+
+    # 4. Global Bind: Resolve symbolic references & propagate column/PII lineage
+    resolved_edges: list[DataEdge] = []
+    seen_edges: set[tuple[str, str, str, str, str]] = set()
+
+    model_upstreams: dict[str, list[str]] = {}
+    for e in edges:
+        if e.kind == "DEPENDS_ON":
+            src = e.source_id
+            if src.startswith("model_ref:"):
+                ref_name = src.split(":", 1)[1].lower()
+                src = name_lookup.get(ref_name, f"model:{src.split(':', 1)[1]}")
+            elif src.startswith("model:"):
+                ref_name = src.split(":", 1)[1].lower()
+                src = name_lookup.get(ref_name, src)
+            tgt = e.target_id
+            if tgt.startswith("model:"):
+                tgt = name_lookup.get(tgt.split(":", 1)[1].lower(), tgt)
+            model_upstreams.setdefault(tgt, []).append(src)
+
+    for e in edges:
+        src = e.source_id
+        tgt = e.target_id
+        if src.startswith("model_ref:"):
+            ref_name = src.split(":", 1)[1]
+            src = name_lookup.get(ref_name.lower(), f"model:{ref_name}")
+        elif src.startswith("model:"):
+            ref_name = src.split(":", 1)[1]
+            src = name_lookup.get(ref_name.lower(), src)
+
+        if tgt.startswith("model:"):
+            ref_name = tgt.split(":", 1)[1]
+            tgt = name_lookup.get(ref_name.lower(), tgt)
+
+        if src.startswith("col_ref:"):
+            col_leaf = src.split(":", 1)[1]
+            parent_owner = ""
+            if tgt in nodes:
+                parent_owner = str(
+                    nodes[tgt].metadata.get("parent_model")
+                    or nodes[tgt].metadata.get("view_id")
+                    or ""
+                )
+            bound_col = ""
+            for up_mdl in model_upstreams.get(parent_owner, []):
+                if up_mdl.startswith("model:"):
+                    up_name = up_mdl.split(":", 1)[1]
+                    candidate_col = f"col:{up_name}.{col_leaf}"
+                    if candidate_col in nodes:
+                        bound_col = candidate_col
+                        break
+            src = bound_col or f"col:{col_leaf}"
+
+        key = (src, tgt, e.kind, e.expression, e.predicate)
+        if key not in seen_edges:
+            seen_edges.add(key)
+            resolved_edges.append(
+                DataEdge(
+                    source_id=src,
+                    target_id=tgt,
+                    kind=e.kind,
+                    expression=e.expression,
+                    join_type=e.join_type,
+                    join_condition=e.join_condition,
+                    predicate=e.predicate,
+                    line=e.line,
+                )
+            )
+
+    # 5. Propagate PII taint downstream across PROJECTS_COLUMN edges
+    col_edges = [e for e in resolved_edges if e.kind == "PROJECTS_COLUMN"]
+    changed = True
+    while changed:
+        changed = False
+        for ce in col_edges:
+            src_node = nodes.get(ce.source_id)
+            tgt_node = nodes.get(ce.target_id)
+            if (
+                src_node
+                and tgt_node
+                and src_node.unmasked_pii
+                and not tgt_node.unmasked_pii
+            ):
+                expr_low = tgt_node.formula.lower()
+                if not any(m in expr_low for m in ("mask", "sha2", "md5", "hash")):
+                    nodes[ce.target_id] = DataNode(
+                        node_id=tgt_node.node_id,
+                        kind=tgt_node.kind,
+                        name=tgt_node.name,
+                        qualified_name=tgt_node.qualified_name,
+                        domain=tgt_node.domain,
+                        layer=tgt_node.layer,
+                        file_path=tgt_node.file_path,
+                        grain=tgt_node.grain,
+                        primary_key=tgt_node.primary_key,
+                        formula=tgt_node.formula,
+                        critical_invariant=tgt_node.critical_invariant,
+                        data_type=tgt_node.data_type,
+                        pii_tag=src_node.pii_tag,
+                        unmasked_pii=True,
+                        sql_text=tgt_node.sql_text,
+                        filters=tgt_node.filters,
+                        joins=tgt_node.joins,
+                        metadata=tgt_node.metadata,
+                    )
+                    changed = True
+
+    return WorkspaceExtraction(
+        project_name=project_name,
+        files=files_meta,
+        nodes=nodes,
+        edges=resolved_edges,
+        verified_queries=verified_queries,
+        diagnostics=diagnostics,
+    )

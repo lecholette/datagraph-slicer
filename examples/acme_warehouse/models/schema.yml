@@ -1,0 +1,111 @@
+version: 2
+
+sources:
+  - name: core_warehouse
+    database: WAREHOUSE_PROD
+    schema: CORE
+    tables:
+      - name: dim_customer
+        description: "Core enterprise customer dimension"
+        columns:
+          - name: dim_customer_id
+            tests: [unique, not_null]
+          - name: customer_segment
+          - name: billing_region
+      - name: arr_monthly_snapshots
+        description: "Monthly customer ARR snapshot records by hierarchy"
+        columns:
+          - name: dim_customer_id
+            tests: [not_null]
+          - name: month_end_date
+            tests: [not_null]
+          - name: business_unit_hierarchy
+  - name: raw_stripe
+    database: WAREHOUSE_RAW
+    schema: STRIPE
+    tables:
+      - name: charges
+  - name: raw_usage
+    database: WAREHOUSE_RAW
+    schema: CARD
+    tables:
+      - name: settlements
+  - name: raw_treasury
+    database: WAREHOUSE_RAW
+    schema: TREASURY
+    tables:
+      - name: daily_fx_rates
+  - name: raw_erp
+    database: WAREHOUSE_RAW
+    schema: NETSUITE
+    tables:
+      - name: gl_journal_lines
+
+models:
+  - name: BASE_NRR_COHORTS
+    description: "Stitched customer cohort ARR table for NRR and GRR calculation"
+    meta:
+      project: dbt_warehouse
+      layer: marts
+      grain: "dim_customer_id, month_end_date"
+      primary_key: "dim_customer_id"
+    columns:
+      - name: dim_customer_id
+        tests: [not_null]
+      - name: month_end_date
+        tests: [not_null]
+      - name: hierarchy
+      - name: p1_arr_usd
+      - name: p2_arr_usd
+
+  - name: fact_subscription_ledger_revenue
+    description: "Unified commerce ledger revenue across order fulfillments and expense card settlements"
+    meta:
+      project: dbt_warehouse
+      layer: marts
+      grain: "ledger_entry_id"
+      primary_key: "ledger_entry_id"
+    columns:
+      - name: ledger_entry_id
+        tests: [unique, not_null]
+      - name: booking_id
+      - name: dim_customer_id
+      - name: recognition_date
+      - name: booking_status
+      - name: gross_revenue_usd
+      - name: revenue_usd
+
+  - name: fact_order_fulfillment_revenue
+    description: "Recognized order fulfillment revenue mart excluding voided and unrecognized transactions"
+    meta:
+      project: dbt_warehouse
+      layer: marts
+      grain: "booking_id, recognition_month"
+      primary_key: "booking_id"
+      required_filters:
+        - "booking_status != 'VOIDED'"
+        - "recognition_date IS NOT NULL"
+    columns:
+      - name: booking_id
+        tests: [not_null]
+      - name: recognition_month
+        tests: [not_null]
+      - name: gross_booking_revenue_usd
+      - name: revenue_usd
+
+  - name: fact_erp_revenue_reconciliation
+    description: "NetSuite GL revenue posted lines compared against commerce ledger revenue"
+    meta:
+      project: dbt_warehouse
+      layer: marts
+      grain: "posting_month, gl_account_id"
+      primary_key: "gl_journal_id"
+    columns:
+      - name: gl_journal_id
+        tests: [unique, not_null]
+      - name: booking_id
+      - name: posting_month
+      - name: booking_status
+      - name: recognition_date
+      - name: revenue_usd
+      - name: variance_usd
