@@ -70,10 +70,29 @@ def slice_semantic_context(
         rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
         est_tokens = tokens_for_length(len(rendered))
         if est_tokens > max_tokens:
+            # First drop 2-hop upstream table column lists and column expressions
             for s in slices:
                 if len(s.get("verified_queries", [])) > 1:
                     s["verified_queries"] = s["verified_queries"][:1]
                 s.pop("dimensions", None)
+                if "columns" in s and len(s["columns"]) > 15:
+                    s["columns"] = [{"name": c["name"], "expr": ""} for c in s["columns"]]
+                for t in s.get("upstream_dependencies", {}).get("tables", []):
+                    if t.get("hop", 1) > 1:
+                        t.pop("columns", None)
+            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+            est_tokens = tokens_for_length(len(rendered))
+        if est_tokens > max_tokens:
+            # Next drop 1-hop upstream table column lists
+            for s in slices:
+                for t in s.get("upstream_dependencies", {}).get("tables", []):
+                    t.pop("columns", None)
+            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+            est_tokens = tokens_for_length(len(rendered))
+        if est_tokens > max_tokens:
+            for s in slices:
+                s.pop("columns", None)
+                s.pop("ctes", None)
             rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
             est_tokens = tokens_for_length(len(rendered))
             if est_tokens > max_tokens:
@@ -161,34 +180,83 @@ def _build_measure_slice(
 
 def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[str, Any]:
     col_rows = store.rows(
-        "SELECT name, formula, pii_tag, unmasked_pii FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY name",
+        "SELECT name, formula, pii_tag, unmasked_pii FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
         (node.file_path,),
     )
-    up_rows = store.rows(
-        "SELECT source_id FROM edges WHERE target_id = ? AND kind = 'DEPENDS_ON'",
-        (node.node_id,),
+    cte_rows = store.rows(
+        "SELECT name, grain, filters_json, joins_json FROM nodes WHERE kind = 'cte' AND file_path = ? ORDER BY rowid",
+        (node.file_path,),
     )
-    up_tables: list[dict[str, str]] = []
-    for r in up_rows:
-        up_node = store.get_node(str(r["source_id"]))
-        if up_node:
-            up_tables.append(
+    ctes_info: list[dict[str, Any]] = []
+    all_joins: list[str] = list(node.joins)
+    for cr in cte_rows:
+        c_filters = json.loads(str(cr["filters_json"] or "[]"))
+        c_joins = json.loads(str(cr["joins_json"] or "[]"))
+        all_joins.extend(c_joins)
+        if c_filters or c_joins:
+            ctes_info.append(
                 {
-                    "name": up_node.name,
-                    "key": up_node.primary_key or up_node.grain or "",
+                    "name": str(cr["name"]),
+                    "grain": str(cr["grain"] or ""),
+                    "filters": c_filters,
+                    "joins": c_joins,
                 }
             )
+
+    # Traverse 2 hops of upstream dependencies so staging + intermediate columns are visible
+    up_tables: list[dict[str, str]] = []
+    seen_up: set[str] = set()
+    frontier = [node.node_id]
+    for hop in range(2):
+        next_frontier: list[str] = []
+        for curr_id in frontier:
+            up_rows = store.rows(
+                "SELECT source_id FROM edges WHERE target_id = ? AND kind = 'DEPENDS_ON'",
+                (curr_id,),
+            )
+            for r in up_rows:
+                sid = str(r["source_id"])
+                if sid in seen_up:
+                    continue
+                seen_up.add(sid)
+                up_node = store.get_node(sid)
+                if up_node:
+                    up_cols = [
+                        str(cr["name"])
+                        for cr in store.rows(
+                            "SELECT name FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
+                            (up_node.file_path,),
+                        )
+                    ]
+                    entry: dict[str, Any] = {
+                        "name": up_node.name,
+                        "key": up_node.primary_key or up_node.grain or "",
+                        "file": up_node.file_path,
+                        "hop": hop + 1,
+                    }
+                    if up_cols:
+                        entry["columns"] = ", ".join(up_cols)
+                    up_tables.append(entry)
+                    next_frontier.append(sid)
+        frontier = next_frontier
+
     return {
         "metric": node.name,
         "domain": node.domain or node.layer or "warehouse",
+        "file_path": node.file_path,
         "target_measure": {
             "name": node.name,
             "grain": node.grain,
             "formula": f"TABLE {node.qualified_name} ({len(col_rows)} columns)",
             "additivity": "unknown",
             "critical_invariant": "; ".join(node.filters) if node.filters else "Governed dbt model",
-            "derived_invariants": [],
+            "derived_invariants": all_joins[:6],
         },
+        "columns": [
+            {"name": str(r["name"]), "expr": str(r["formula"] or "")}
+            for r in col_rows
+        ],
+        "ctes": ctes_info,
         "upstream_dependencies": {
             "views": [],
             "tables": up_tables,
@@ -228,8 +296,9 @@ def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens
         return "<semantic_slices>\n" + "\n".join(blocks) + "\n</semantic_slices>"
 
     tm = payload.get("target_measure", {})
+    file_attr = f' file={_xml_attr(payload["file_path"])}' if payload.get("file_path") else ""
     lines = [
-        f'<semantic_slice metric={_xml_attr(payload.get("metric", ""))} domain={_xml_attr(payload.get("domain", ""))}>',
+        f'<semantic_slice metric={_xml_attr(payload.get("metric", ""))} domain={_xml_attr(payload.get("domain", ""))}{file_attr}>',
         f'  <target_measure name={_xml_attr(tm.get("name", ""))} grain={_xml_attr(tm.get("grain", ""))}>',
         f'    <formula>{_xml_escape(tm.get("formula", ""))}</formula>',
     ]
@@ -238,14 +307,25 @@ def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens
             f'    <critical_invariant>{_xml_escape(tm.get("critical_invariant", ""))}</critical_invariant>'
         )
     lines.append("  </target_measure>")
+    if payload.get("columns"):
+        lines.append("  <columns>")
+        for c in payload["columns"]:
+            expr_attr = f' expr={_xml_attr(c["expr"])}' if c.get("expr") and c["expr"] != c["name"] else ""
+            lines.append(f'    <column name={_xml_attr(c["name"])}{expr_attr} />')
+        lines.append("  </columns>")
     lines.append("  <upstream_dependencies>")
     for v in payload.get("upstream_dependencies", {}).get("views", []):
         lines.append(
             f'    <view name={_xml_attr(v.get("name", ""))} grain={_xml_attr(v.get("grain", ""))} />'
         )
     for t in payload.get("upstream_dependencies", {}).get("tables", []):
+        extra_attrs = ""
+        if t.get("file"):
+            extra_attrs += f' file={_xml_attr(t["file"])}'
+        if t.get("columns"):
+            extra_attrs += f' columns={_xml_attr(t["columns"])}'
         lines.append(
-            f'    <table name={_xml_attr(t.get("name", ""))} key={_xml_attr(t.get("key", ""))} />'
+            f'    <table name={_xml_attr(t.get("name", ""))} key={_xml_attr(t.get("key", ""))}{extra_attrs} />'
         )
     lines.append("  </upstream_dependencies>")
     lines.append("  <verified_queries>")
@@ -339,16 +419,18 @@ def route_data_prompt(
         words = set(re.findall(r"[A-Za-z0-9_]{2,}", low_prompt))
         candidates = [
             store._row_to_node(r)
-            for r in store.rows("SELECT * FROM nodes WHERE kind IN ('measure', 'semantic_view', 'model')")
+            for r in store.rows(
+                "SELECT * FROM nodes WHERE kind IN ('measure', 'semantic_view', 'model', 'column')"
+            )
         ]
         scored: list[tuple[float, DataNode]] = []
         for m in candidates:
             score = 0.0
-            if m.name.lower() in words:
-                score += 10.0
+            if m.name.lower() in words or m.name.lower() in low_prompt:
+                score += 12.0 if m.kind != "column" else 9.0
             for tok in m.name.lower().split("_"):
-                if tok in words:
-                    score += 3.0
+                if len(tok) > 2 and tok in words:
+                    score += 3.0 if m.kind != "column" else 1.5
             if m.domain and m.domain.lower() in low_prompt:
                 score += 4.0
             for syn in m.metadata.get("synonyms", []):
@@ -356,8 +438,9 @@ def route_data_prompt(
                     score += 8.0
             if score > 0:
                 scored.append((score, m))
-        scored.sort(key=lambda pair: (-pair[0], pair[1].kind != "measure", pair[1].name))
-        top_anchors = [pair[1].node_id for pair in scored[:5]]
+        kind_rank = {"measure": 0, "model": 1, "semantic_view": 2, "column": 3}
+        scored.sort(key=lambda pair: (-pair[0], kind_rank.get(pair[1].kind, 9), pair[1].name))
+        top_anchors = [pair[1].node_id for pair in scored[:6]]
 
         is_reconcile = any(
             w in low_prompt for w in ("vs", "variance", "reconcile", "lower", "higher", "differs", "why is")

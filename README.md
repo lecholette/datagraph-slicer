@@ -2,10 +2,40 @@
 
 Static data warehouse, `dbt`, and Snowflake Semantic View graph slicer: bounded `<semantic_slice>` LLM context extraction, column-level CTE lineage & root-cause analysis (`flow`), downstream BI/Agent blast-radius (`impact`), `<25ms` semantic prompt routing (`route`), PageRank warehouse maps (`map`), and pre-commit/CI metric-drift & PII governance (`delta`).
 
-## Architectural Docs
+## Architectural & Benchmark Docs
 
 - **Reflections & Ecosystem Gap Analysis**: [`docs/datagraph_slicer_reflections_2026.md`](docs/datagraph_slicer_reflections_2026.md)
 - **Claude Fable 5.2 System Design Specification**: [`docs/fable_5_2_datagraph_slicer_design.md`](docs/fable_5_2_datagraph_slicer_design.md)
+- **Gemini Reflections — Benchmark Landscape**: [`docs/gemini_reflections_benchmarks_2026.md`](docs/gemini_reflections_benchmarks_2026.md)
+- **Multi-Model A/B Benchmark Results (`ade-bench` & `semantic-slice`)**: [`docs/multi_model_benchmark_results_2026.md`](docs/multi_model_benchmark_results_2026.md)
+
+## Multi-Model A/B Benchmark Summary
+
+### Track 1: `dbt-labs/ade-bench` Warehouse Engineering (`helixops_saas` 6-Task Suite)
+
+| Model | Condition | Tasks Passed | Total Turns | Input Tokens (incl. Cache) | Wall-Clock Time | Cost (`\$`) |
+|---|---|---:|---:|---:|---:|---:|
+| `claude-haiku-5-5` | `baseline` | `5/6` (`83.3%`) | `95` | `5,354,945` | `365.77s` | `\$0.1487` |
+| `claude-haiku-5-5` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`69` (`-27.4%`)** | **`3,445,902` (`-35.7%`)** | **`206.13s` (`-43.6%`)** | **`\$0.1162` (`-21.9%`)** |
+| `claude-sonnet-5-5` | `baseline` | `5/6` (`83.3%`) | `42` | `2,434,301` | `150.59s` | `\$1.6335` |
+| `claude-sonnet-5-5` | **`with_datagraph_slicer`** | `5/6` (`83.3%`) | **`24` (`-42.9%`)** | **`1,497,814` (`-38.5%`)** | **`89.48s` (`-40.6%`)** | **`\$1.4309` (`-12.4%`)** |
+| `claude-opus-5-5` | `baseline` | `6/6` (`100.0%`) | `41` | `2,371,051` | `246.94s` | `\$3.3330` |
+| `claude-opus-5-5` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`40` (`-2.4%`)** | `2,569,154` | **`225.38s` (`-8.7%`)** | **`\$3.3241`** |
+| `codex` | `baseline` | `6/6` (`100.0%`) | `55` | `5,337,445` | `374.47s` | — |
+| `codex` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`43` (`-21.8%`)** | **`4,356,562` (`-18.4%`)** | **`315.47s` (`-15.8%`)** | — |
+
+### Track 2: Semantic Layer & Bounded Context Slicing (`full_catalog` vs. `datagraph_slice`)
+
+| Model | Condition | Accuracy (Passed) | Avg Warehouse Context Tokens | Total Output Tokens | Total Wall-Clock Time |
+|---|---|---:|---:|---:|---:|
+| `claude-haiku-5-5` | `baseline_full_catalog` | `1/5` (`20.0%`) | `5,582` | `8,018` | `62.74s` |
+| `claude-haiku-5-5` | **`with_datagraph_slice`** | **`5/5` (`100.0%`)** | **`182` (`-96.7%`)** | **`4,548` (`-43.3%`)** | **`40.95s` (`-34.7%`)** |
+| `claude-sonnet-5-5` | `baseline_full_catalog` | `5/5` (`100.0%`) | `5,582` | `2,766` | `35.65s` |
+| `claude-sonnet-5-5` | **`with_datagraph_slice`** | **`5/5` (`100.0%`)** | **`182` (`-96.7%`)** | **`1,539` (`-44.4%`)** | **`27.40s` (`-23.1%`)** |
+| `claude-opus-5-5` | `baseline_full_catalog` | `5/5` (`100.0%`) | `5,582` | `2,290` | `44.87s` |
+| `claude-opus-5-5` | **`with_datagraph_slice`** | **`5/5` (`100.0%`)** | **`182` (`-96.7%`)** | **`1,609` (`-29.7%`)** | **`42.79s` (`-4.6%`)** |
+| `codex` | `baseline_full_catalog` | `4/5` (`80.0%`) | `5,582` | `718` | `49.78s` |
+| `codex` | **`with_datagraph_slice`** | **`5/5` (`100.0%`)** | **`182` (`-96.7%`)** | **`530` (`-26.2%`)** | **`39.45s` (`-20.8%`)** |
 
 ## Quick Start (`examples/acme_warehouse`)
 

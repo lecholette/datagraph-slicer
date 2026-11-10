@@ -19,7 +19,16 @@ def _resolve_flow_endpoint(
     """Resolve a flow endpoint token ('mart', 'erp', 'netsuite', model name, or view name) purely from graph metadata."""
     clean = token.strip()
     try:
-        node = store.resolve_anchor(clean, preferred_kinds=("model", "semantic_view", "measure"))
+        node = store.resolve_anchor(
+            clean, preferred_kinds=("model", "semantic_view", "measure", "column", "cte")
+        )
+        if node.kind in {"column", "cte"}:
+            parent_model = str(node.metadata.get("parent_model") or "")
+            if parent_model:
+                pid = parent_model if parent_model.startswith("model:") else f"model:{parent_model}"
+                p_node = store.get_node(pid)
+                if p_node and p_node.node_id != exclude_node_id:
+                    return p_node
         if node.node_id != exclude_node_id:
             return node
     except AnchorNotFoundError:
@@ -124,6 +133,11 @@ def _collect_lineage_chain(store: DataGraphStore, node: DataNode, metric: str) -
             if up_models
             else node
         )
+    elif node.kind in {"column", "cte"}:
+        parent_model = str(node.metadata.get("parent_model") or "")
+        pid = parent_model if parent_model.startswith("model:") else f"model:{parent_model}"
+        p_node = store.get_node(pid) if parent_model else None
+        primary_model = p_node or node
     else:
         primary_model = node
 
@@ -144,6 +158,23 @@ def _collect_lineage_chain(store: DataGraphStore, node: DataNode, metric: str) -
             up_node = store.get_node(str(r["source_id"]))
             if up_node and up_node.kind in {"model", "source"} and up_node.node_id not in seen_ids:
                 queue.append(up_node)
+
+    # Also collect downstream models that project or reference `metric` so single-column flow shows full staging -> int -> mart path
+    down_queue = [primary_model]
+    seen_down: set[str] = {primary_model.node_id}
+    downstream_models: list[DataNode] = []
+    while down_queue:
+        curr = down_queue.pop(0)
+        down_rows = store.rows(
+            "SELECT target_id FROM edges WHERE source_id = ? AND kind = 'DEPENDS_ON'",
+            (curr.node_id,),
+        )
+        for r in down_rows:
+            dn_node = store.get_node(str(r["target_id"]))
+            if dn_node and dn_node.kind == "model" and dn_node.node_id not in seen_down:
+                seen_down.add(dn_node.node_id)
+                downstream_models.append(dn_node)
+                down_queue.append(dn_node)
 
     if sem_view is None:
         sv_rows = store.rows(
@@ -168,7 +199,10 @@ def _collect_lineage_chain(store: DataGraphStore, node: DataNode, metric: str) -
     all_joins: list[dict[str, str]] = []
     metric_transformations: list[dict[str, Any]] = []
 
-    for mdl in reversed(visited):
+    ordered_models = list(reversed(visited)) + [
+        dm for dm in downstream_models if dm.node_id not in seen_ids
+    ]
+    for mdl in ordered_models:
         if mdl.kind != "model":
             continue
         cte_rows = store.rows(
