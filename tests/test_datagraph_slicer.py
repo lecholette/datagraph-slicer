@@ -466,3 +466,178 @@ def test_flow_topology_case_and_join_fan_out_risk(tmp_path: Path) -> None:
         assert single_data_only["data_only"] is True
         assert all(s["filter_predicates"] == [] and s["joins"] == [] for s in single_data_only["steps"])
 
+
+def test_mysql_ddl_ingestion_and_composite_keys(tmp_path: Path) -> None:
+    mysql_ddl = """
+    CREATE TABLE `saas_oltp`.`orders` (
+      `tenant_id` BIGINT UNSIGNED NOT NULL,
+      `order_id` BIGINT UNSIGNED NOT NULL,
+      `account_id` BIGINT UNSIGNED NOT NULL,
+      `parent_order_id` BIGINT UNSIGNED NULL,
+      `order_status` VARCHAR(32) NOT NULL,
+      `subtotal_cents` BIGINT NOT NULL,
+      `is_deleted` TINYINT(1) NOT NULL DEFAULT 0,
+      `created_at` DATETIME NOT NULL,
+      PRIMARY KEY (`tenant_id`, `order_id`),
+      CONSTRAINT `fk_orders_account` FOREIGN KEY (`tenant_id`, `account_id`)
+        REFERENCES `saas_oltp`.`accounts` (`tenant_id`, `account_id`),
+      CONSTRAINT `fk_orders_parent` FOREIGN KEY (`tenant_id`, `parent_order_id`)
+        REFERENCES `saas_oltp`.`orders` (`tenant_id`, `order_id`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    """
+    ddl_file = tmp_path / "mysql_schema.ddl"
+    ddl_file.write_text(mysql_ddl, encoding="utf-8")
+
+    db_path = tmp_path / ".datagraph" / "index.db"
+    with DataGraphStore(db_path) as store:
+        summary = store.sync(tmp_path)
+        assert summary["files_indexed"] == 1
+        orders_node = store.get_node("model:orders")
+        assert orders_node is not None
+        assert orders_node.grain == "tenant_id, order_id"
+        assert orders_node.metadata["primary_key_columns"] == ["tenant_id", "order_id"]
+        fks = orders_node.metadata["foreign_keys"]
+        assert len(fks) == 2
+        self_fks = [fk for fk in fks if fk.get("is_self_reference")]
+        assert len(self_fks) == 1
+
+        is_del_col = store.get_node("col:orders.is_deleted")
+        assert is_del_col is not None
+        assert is_del_col.metadata["is_mysql_tinyint_bool"] is True
+
+
+def test_relation_bound_expression_normalization() -> None:
+    from datagraph_slicer.ingestor import normalize_sql_expr_alias_independent
+
+    alias_map = {"o": "fact_orders", "r": "fact_refunds"}
+    expr_orders = normalize_sql_expr_alias_independent("SUM(o.amount_usd)", alias_map=alias_map)
+    expr_refunds = normalize_sql_expr_alias_independent("SUM(r.amount_usd)", alias_map=alias_map)
+    assert expr_orders != expr_refunds
+    assert "fact_orders.amount_usd" in expr_orders
+    assert "fact_refunds.amount_usd" in expr_refunds
+
+
+def test_validate_semantic_view_ddl_and_cortex_yaml(tmp_path: Path) -> None:
+    from datagraph_slicer.validator import (
+        build_migration_slice,
+        validate_cortex_yaml,
+        validate_semantic_view_ddl,
+    )
+
+    schema_ddl = """
+    CREATE OR REPLACE TABLE ANALYTICS.MARTS.DIM_ACCOUNTS (
+      tenant_id NUMBER(38,0) NOT NULL,
+      account_id NUMBER(38,0) NOT NULL,
+      account_name VARCHAR(255),
+      billing_email VARCHAR(255),
+      is_test_account BOOLEAN,
+      PRIMARY KEY (tenant_id, account_id)
+    );
+    CREATE OR REPLACE TABLE ANALYTICS.MARTS.FACT_ORDERS (
+      tenant_id NUMBER(38,0) NOT NULL,
+      order_id NUMBER(38,0) NOT NULL,
+      account_id NUMBER(38,0) NOT NULL,
+      parent_order_id NUMBER(38,0),
+      order_status VARCHAR(32),
+      net_revenue_usd NUMBER(18,2),
+      account_nrr_ratio NUMBER(18,4),
+      PRIMARY KEY (tenant_id, order_id),
+      FOREIGN KEY (tenant_id, account_id) REFERENCES ANALYTICS.MARTS.DIM_ACCOUNTS(tenant_id, account_id)
+    );
+    """
+    (tmp_path / "schema.ddl").write_text(schema_ddl, encoding="utf-8")
+    views_dir = tmp_path / "views"
+    views_dir.mkdir()
+    (views_dir / "v_legacy_orders.sql").write_text(
+        """
+        CREATE VIEW v_legacy_orders AS
+        SELECT
+          o.tenant_id,
+          o.account_id,
+          SUM(o.net_revenue_usd) AS net_revenue_usd
+        FROM ANALYTICS.MARTS.FACT_ORDERS o
+        JOIN ANALYTICS.MARTS.DIM_ACCOUNTS a
+          ON o.tenant_id = a.tenant_id AND o.account_id = a.account_id
+        WHERE o.order_status IN ('COMPLETED', 'PARTIALLY_REFUNDED')
+          AND a.is_test_account = FALSE
+        GROUP BY 1, 2
+        """,
+        encoding="utf-8",
+    )
+
+    bad_sv_sql = """
+    CREATE OR REPLACE SEMANTIC VIEW SV_SAAS_ORDERS
+      TABLES (
+        orders AS ANALYTICS.MARTS.FACT_ORDERS PRIMARY KEY (tenant_id, order_id),
+        accounts AS ANALYTICS.MARTS.DIM_ACCOUNTS PRIMARY KEY (tenant_id, account_id)
+      )
+      RELATIONSHIPS (
+        orders_to_accounts AS orders (account_id) REFERENCES accounts (account_id),
+        orders_to_parent AS orders (parent_order_id) REFERENCES orders (order_id)
+      )
+      FACTS (
+        orders.net_revenue_usd AS orders.net_revenue_usd,
+        orders.ghost_col AS orders.non_existent_col
+      )
+      DIMENSIONS (
+        accounts.account_name AS accounts.account_name
+      )
+      METRICS (
+        orders.recognized_revenue AS SUM(orders.net_revenue_usd),
+        orders.nrr AS AVG(orders.account_nrr_ratio)
+      )
+    WHERE orders.order_status = 'COMPLETED'
+    ;
+    """
+    bad_sv_path = tmp_path / "bad_sv.sql"
+    bad_sv_path.write_text(bad_sv_sql, encoding="utf-8")
+
+    bad_cortex_yaml = """
+name: saas_orders_semantic_model
+tables:
+  - name: accounts
+    base_table:
+      database: ANALYTICS
+      schema: MARTS
+      table: DIM_ACCOUNTS
+    dimensions:
+      - name: account_name
+        expr: account_name
+        sample_values:
+          - Acme Corp
+          - CFO@acmecorp.com
+      - name: fake_dim
+        expr: missing_column_xyz
+verified_queries:
+  - name: revenue_for_user
+    question: What is revenue for john.doe@example.com?
+    sql: SELECT SUM(net_revenue_usd) FROM fact_orders WHERE email = 'john.doe@example.com'
+"""
+    bad_yaml_path = tmp_path / "bad_cortex.yaml"
+    bad_yaml_path.write_text(bad_cortex_yaml, encoding="utf-8")
+
+    db_path = tmp_path / ".datagraph" / "index.db"
+    with DataGraphStore(db_path) as store:
+        store.sync(tmp_path)
+        sv_res = validate_semantic_view_ddl(store, bad_sv_path)
+        assert sv_res["valid"] is False
+        codes = {i["code"] for i in sv_res["issues"]}
+        assert "SV_INVALID_TOP_LEVEL_WHERE" in codes
+        assert "SV_INCOMPLETE_COMPOSITE_KEY" in codes
+        assert "SV_SELF_REFERENTIAL_RELATIONSHIP" in codes
+        assert "SV_UNKNOWN_COLUMN" in codes
+        assert "SV_NON_ADDITIVE_RATIO_AVERAGING" in codes
+        assert "SV_DROPPED_ELIGIBILITY_FILTER" in codes
+
+        yaml_res = validate_cortex_yaml(store, bad_yaml_path)
+        assert yaml_res["valid"] is False
+        yaml_codes = {i["code"] for i in yaml_res["issues"]}
+        assert "SV_METADATA_PII_LEAK" in yaml_codes
+        assert "SV_CORTEX_UNKNOWN_COLUMN" in yaml_codes
+
+        mig = build_migration_slice(store, target_view="SV_SAAS_ORDERS")
+        assert "<migration_slice" in mig["rendered"]
+        assert "fact_orders_to_dim_accounts AS fo (tenant_id, account_id) REFERENCES da (tenant_id, account_id)" in mig["rendered"]
+        assert "v_legacy_orders" in mig["rendered"]
+
+

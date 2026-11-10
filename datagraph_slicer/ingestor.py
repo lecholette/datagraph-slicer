@@ -194,12 +194,22 @@ def classify_formula_additivity(formula: str) -> tuple[str, list[str]]:
     return "unknown", derived_invariants
 
 
-def normalize_sql_expr_alias_independent(sql_expr: str) -> str:
-    """Normalize a SQL expression or predicate stripping table qualifier prefixes (e.g. a.col -> col)."""
+def normalize_sql_expr_alias_independent(
+    sql_expr: str,
+    alias_map: dict[str, str] | None = None,
+) -> str:
+    """Normalize a SQL expression or predicate, binding table aliases to canonical relation names when known."""
     try:
         ast = sqlglot.parse_one(sql_expr, read="snowflake")
         for col in ast.find_all(exp.Column):
-            col.set("table", None)
+            if col.table and alias_map:
+                bound_tbl = alias_map.get(col.table.lower())
+                if bound_tbl:
+                    col.set("table", exp.to_identifier(bound_tbl))
+                else:
+                    col.set("table", None)
+            else:
+                col.set("table", None)
         return ast.sql(dialect="snowflake")
     except Exception:
         return " ".join(sql_expr.split())
@@ -872,8 +882,13 @@ def parse_semantic_view_sql(
         elif dim_names and not measure_grain:
             measure_grain = ", ".join(dim_names[:2])
 
+        sv_alias_map = (
+            {k: str(v["table"]).lower() for k, v in table_aliases.items()}
+            if len(table_aliases) > 1
+            else None
+        )
         additivity, derived_invs = classify_formula_additivity(formula)
-        formula_norm = normalize_sql_expr_alias_independent(formula)
+        formula_norm = normalize_sql_expr_alias_independent(formula, alias_map=sv_alias_map)
 
         measure_id = f"measure:{view_name}.{metric_name}"
         is_pii, pii_tag = is_pii_column_name(metric_name)
@@ -1119,6 +1134,7 @@ def parse_snowflake_ddl_schema(
                     "ddl_table": True,
                     "schema": schema_prefix,
                     "primary_key_columns": pk_cols,
+                    "primary_keys": pk_cols,
                     "foreign_keys": fks,
                     "column_types": {cn: ct for cn, ct, _ in col_defs},
                 },
@@ -1146,6 +1162,7 @@ def parse_snowflake_ddl_schema(
                         "data_type": c_type,
                         "not_null": not_null,
                         "is_primary_key": c_name in pk_cols,
+                        "is_mysql_tinyint_bool": "tinyint(1)" in c_type,
                     },
                 )
             )

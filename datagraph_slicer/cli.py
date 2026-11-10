@@ -16,6 +16,7 @@ from .impact import compute_impact
 from .ingestor import DataGraphError
 from .slicer import build_data_map, route_data_prompt, slice_semantic_context
 from .store import DataGraphStore
+from .validator import build_migration_slice, validate_cortex_yaml, validate_semantic_view_ddl
 
 DEFAULT_DB_PATH = ".datagraph/graph.sqlite"
 
@@ -52,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--table", action="append", default=[], help="Target dbt model or table name")
     p_slice.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
     p_slice.add_argument("--max-tokens", type=int, default=800, help="Token budget for slice output (default: 800)")
+    p_slice.add_argument("--purpose", choices=("default", "migration"), default="default", help="Emit a migration slice when --purpose migration is set")
     p_slice.add_argument("--format", choices=("xml", "json", "markdown"), default="xml")
     p_slice.add_argument("--include-dimensions", action="store_true", help="Include dimension definitions")
     p_slice.add_argument("--strict-anchors", action="store_true", help="Raise AmbiguousAnchorError when unqualified anchor matches multiple views/models")
@@ -118,6 +120,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--format", choices=("json", "markdown"), default="json")
     p_route.add_argument("--snapshot", action="store_true")
 
+    # 8. validate
+    p_val = sub.add_parser("validate", help="Offline Snowflake Semantic View compiler-rule & Cortex YAML validator")
+    p_val.add_argument("files", nargs="*", help="Semantic View .sql or Cortex .yaml files to validate")
+    p_val.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
+    p_val.add_argument("--require-predicate", action="append", default=[], help="Required row-eligibility predicate")
+    p_val.add_argument("--format", choices=("json", "markdown"), default="markdown")
+
+    # 9. scaffold
+    p_scaf = sub.add_parser("scaffold", help="Emit <migration_slice> for migrating tables & legacy views to a Snowflake Semantic View")
+    p_scaf.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
+    p_scaf.add_argument("--view", default="SV_MIGRATED_ANALYTICS", help="Target Semantic View name")
+    p_scaf.add_argument("--table", action="append", default=[], help="Optional physical table filter")
+    p_scaf.add_argument("--format", choices=("xml", "json"), default="xml")
+
     return parser
 
 
@@ -145,6 +161,17 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "slice":
             db_path = _resolve_db_path(args.db)
+            if args.purpose == "migration":
+                with DataGraphStore(db_path, read_only=True) as store:
+                    target_view = args.view[0] if args.view else "SV_MIGRATED_ANALYTICS"
+                    res = build_migration_slice(
+                        store,
+                        target_view=target_view,
+                        target_tables=args.table or None,
+                        fmt="json" if args.format == "json" else "xml",
+                    )
+                print(res["rendered"])
+                return 0
             targets = [
                 *[f"metric:{m}" for m in args.metric],
                 *[f"view:{v}" for v in args.view],
@@ -265,6 +292,50 @@ def main(argv: list[str] | None = None) -> int:
                     f"Recommended command: `{res['recommended_command']}`"
                 )
             return 0
+
+        if args.command == "scaffold":
+            db_path = _resolve_db_path(args.db)
+            with DataGraphStore(db_path, read_only=True) as store:
+                res = build_migration_slice(
+                    store,
+                    target_view=args.view,
+                    target_tables=args.table or None,
+                    fmt=args.format,
+                )
+            print(res["rendered"])
+            return 0
+
+        if args.command == "validate":
+            db_path = _resolve_db_path(args.db)
+            all_diags: list[dict[str, str]] = []
+            all_valid = True
+            with DataGraphStore(db_path, read_only=True) as store:
+                for fpath in args.files:
+                    p = Path(fpath)
+                    if not p.is_file():
+                        raise DataGraphError(f"file not found: {fpath}")
+                    raw_text = p.read_text(encoding="utf-8")
+                    if p.suffix.lower() in {".yml", ".yaml"}:
+                        r = validate_cortex_yaml(store, raw_text, file_path=fpath)
+                    else:
+                        r = validate_semantic_view_ddl(
+                            store,
+                            raw_text,
+                            file_path=fpath,
+                            required_predicates=args.require_predicate or None,
+                        )
+                    if not r["valid"]:
+                        all_valid = False
+                    all_diags.extend(r["diagnostics"])
+            if args.format == "json":
+                print(json.dumps({"valid": all_valid, "diagnostics": all_diags}, indent=2))
+            else:
+                if all_valid and not all_diags:
+                    print("Validation PASSED (0 diagnostics).")
+                else:
+                    for d in all_diags:
+                        print(f"[{d['severity'].upper()}] {d['code']} ({d['file_path']}): {d['message']}")
+            return 0 if all_valid else 1
 
     except DataGraphError as exc:
         print(f"error: {exc}", file=sys.stderr)

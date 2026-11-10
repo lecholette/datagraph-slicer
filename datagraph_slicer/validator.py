@@ -1,0 +1,647 @@
+"""Offline Snowflake Semantic View Compiler-Rule Validator, Cortex YAML Metadata Scanner, and Migration Slice Builder."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+import xml.sax.saxutils as saxutils
+
+import sqlglot
+from sqlglot import exp
+import yaml
+
+from .ingestor import (
+    _extract_balanced_block,
+    _split_top_level_commas,
+    classify_formula_additivity,
+    is_pii_column_name,
+    parse_semantic_view_sql,
+)
+from .store import DataGraphStore
+
+_EMAIL_LITERAL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SSN_LITERAL_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+
+
+def _xml_escape(text: str) -> str:
+    return saxutils.escape(str(text))
+
+
+def _xml_attr(val: str) -> str:
+    return saxutils.quoteattr(str(val))
+
+
+def _has_illegal_top_level_where(raw_sql: str) -> bool:
+    """Detect an illegal trailing top-level WHERE clause in CREATE SEMANTIC VIEW (outside parenthesized blocks)."""
+    depth = 0
+    in_quote = False
+    top_level_chars: list[str] = []
+    for i, ch in enumerate(raw_sql):
+        if ch == "'" and (i == 0 or raw_sql[i - 1] != "\\"):
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                top_level_chars.append(ch)
+    top_level_sql = "".join(top_level_chars)
+    # Remove single-line comments
+    top_level_sql = re.sub(r"--[^\n]*", "", top_level_sql)
+    return bool(re.search(r"\bWHERE\b", top_level_sql, re.IGNORECASE))
+
+
+def validate_semantic_view_ddl(
+    store: DataGraphStore,
+    raw_sql: str | Path,
+    *,
+    file_path: str = "<inline>",
+    required_predicates: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate a Snowflake CREATE [OR REPLACE] SEMANTIC VIEW statement against compiler rules and the DataGraphStore."""
+    if isinstance(raw_sql, Path):
+        if file_path == "<inline>":
+            file_path = str(raw_sql)
+        raw_sql = raw_sql.read_text(encoding="utf-8")
+
+    diagnostics: list[dict[str, str]] = []
+
+    def _add_diag(code: str, severity: str, message: str) -> None:
+        diagnostics.append(
+            {
+                "code": code,
+                "severity": severity,
+                "file_path": file_path,
+                "message": message,
+            }
+        )
+
+    if _has_illegal_top_level_where(raw_sql):
+        _add_diag(
+            "SV_INVALID_TOP_LEVEL_WHERE",
+            "error",
+            "CREATE SEMANTIC VIEW does not permit a top-level WHERE clause; enforce row eligibility in governed dbt marts or conditional CASE WHEN facts/metrics.",
+        )
+
+    v_node, child_nodes, _, _ = parse_semantic_view_sql(file_path, raw_sql)
+    if v_node is None:
+        _add_diag(
+            "SV_SYNTAX_ERROR",
+            "error",
+            "Statement does not contain a valid CREATE [OR REPLACE] SEMANTIC VIEW header.",
+        )
+        return {
+            "valid": False,
+            "view_name": "",
+            "diagnostics": diagnostics,
+            "issues": diagnostics,
+        }
+
+    meta = v_node.metadata
+    table_aliases: dict[str, dict[str, Any]] = meta.get("table_aliases", {})
+    relationships: list[dict[str, Any]] = meta.get("relationships", [])
+    facts_list: list[dict[str, str]] = meta.get("facts", [])
+
+    if not table_aliases:
+        _add_diag(
+            "SV_MISSING_TABLES",
+            "error",
+            f"Semantic view '{v_node.name}' must declare at least one logical table in TABLES (...).",
+        )
+
+    # Map each declared alias to its physical columns and PKs in DataGraphStore
+    alias_to_store_cols: dict[str, set[str]] = {}
+    alias_to_store_pks: dict[str, list[str]] = {}
+    alias_to_model_filters: dict[str, list[str]] = {}
+
+    for alias_low, t_info in table_aliases.items():
+        short_tbl = str(t_info["table"])
+        m_rows = store.rows(
+            "SELECT * FROM nodes WHERE kind IN ('model', 'source') AND LOWER(name) = LOWER(?)",
+            (short_tbl,),
+        )
+        if not m_rows:
+            _add_diag(
+                "SV_UNKNOWN_TABLE",
+                "error",
+                f"Logical table alias '{t_info['alias']}' references physical table '{ t_info['qualified_table'] }' which does not exist in the indexed warehouse.",
+            )
+            alias_to_store_cols[alias_low] = set()
+            alias_to_store_pks[alias_low] = []
+            continue
+
+        m_node = store._row_to_node(m_rows[0])
+        col_rows = store.rows(
+            "SELECT name FROM nodes WHERE kind = 'column' AND LOWER(file_path) = LOWER(?) AND LOWER(qualified_name) LIKE LOWER(?)",
+            (m_node.file_path, f"{m_node.name}.%"),
+        )
+        if not col_rows:
+            col_rows = store.rows(
+                "SELECT name FROM nodes WHERE kind = 'column' AND file_path = ?",
+                (m_node.file_path,),
+            )
+        phys_cols = {str(r["name"]).lower() for r in col_rows}
+        alias_to_store_cols[alias_low] = phys_cols
+
+        store_pk_str = m_node.primary_key or m_node.grain or ""
+        store_pks = [c.strip().lower() for c in store_pk_str.split(",") if c.strip()]
+        alias_to_store_pks[alias_low] = store_pks
+        alias_to_model_filters[alias_low] = list(m_node.filters)
+
+        # Verify declared PRIMARY KEY columns exist on physical table and match composite key if table has one
+        decl_pks = [c.lower() for c in t_info.get("pk_cols", [])]
+        for pk_c in decl_pks:
+            if phys_cols and pk_c not in phys_cols:
+                _add_diag(
+                    "SV_UNKNOWN_COLUMN",
+                    "error",
+                    f"Declared PRIMARY KEY column '{pk_c}' on alias '{t_info['alias']}' does not exist on table '{short_tbl}'.",
+                )
+        if store_pks and decl_pks and set(store_pks) != set(decl_pks):
+            missing_pk = set(store_pks) - set(decl_pks)
+            if missing_pk:
+                _add_diag(
+                    "SV_INCOMPLETE_COMPOSITE_KEY",
+                    "error",
+                    f"Table '{short_tbl}' (alias '{t_info['alias']}') has composite key ({', '.join(store_pks)}) but PRIMARY KEY declaration omitted: {', '.join(sorted(missing_pk))}.",
+                )
+
+    # Also collect logical fact and dimension names per alias so METRICS can reference FACTS or physical columns
+    logical_facts_by_alias: dict[str, set[str]] = {a: set() for a in table_aliases}
+    for f_item in facts_list:
+        f_alias = f_item["alias"].lower()
+        if f_alias in logical_facts_by_alias:
+            logical_facts_by_alias[f_alias].add(f_item["name"].lower())
+
+    # Validate RELATIONSHIPS
+    rel_graph: dict[str, set[str]] = {a: set() for a in table_aliases}
+    for rel in relationships:
+        rel_name = rel["name"]
+        c_alias = rel["child_alias"].lower()
+        p_alias = rel["parent_alias"].lower()
+        fk_cols = [c.lower() for c in rel["fk_cols"]]
+        pk_cols = [c.lower() for c in rel["pk_cols"]]
+
+        if c_alias not in table_aliases:
+            _add_diag(
+                "SV_UNDECLARED_TABLE_ALIAS",
+                "error",
+                f"Relationship '{rel_name}' references undeclared child alias '{rel['child_alias']}'.",
+            )
+            continue
+        if p_alias not in table_aliases:
+            _add_diag(
+                "SV_UNDECLARED_TABLE_ALIAS",
+                "error",
+                f"Relationship '{rel_name}' references undeclared parent alias '{rel['parent_alias']}'.",
+            )
+            continue
+
+        if c_alias == p_alias:
+            _add_diag(
+                "SV_SELF_REFERENTIAL_RELATIONSHIP",
+                "error",
+                f"Relationship '{rel_name}' is self-referential on alias '{rel['child_alias']}'; materialize hierarchies in a governed projection.",
+            )
+            continue
+
+        parent_decl_pks = [c.lower() for c in table_aliases[p_alias].get("pk_cols", [])]
+        if not parent_decl_pks:
+            _add_diag(
+                "SV_UNDECLARED_PARENT_KEY",
+                "error",
+                f"Relationship '{rel_name}' references parent alias '{rel['parent_alias']}' which has no declared PRIMARY KEY in TABLES (...).",
+            )
+        else:
+            effective_pk_cols = pk_cols or parent_decl_pks
+            if len(fk_cols) != len(effective_pk_cols):
+                _add_diag(
+                    "SV_RELATIONSHIP_ARITY_MISMATCH",
+                    "error",
+                    f"Relationship '{rel_name}' maps {len(fk_cols)} FK column(s) to {len(effective_pk_cols)} parent key column(s).",
+                )
+            elif set(effective_pk_cols) < set(parent_decl_pks):
+                missing_k = [k for k in parent_decl_pks if k not in set(effective_pk_cols)]
+                _add_diag(
+                    "SV_INCOMPLETE_COMPOSITE_KEY",
+                    "error",
+                    f"Relationship '{rel_name}' references partial composite key ({', '.join(effective_pk_cols)}) on '{rel['parent_alias']}'; missing key column(s): {', '.join(missing_k)}.",
+                )
+            elif set(effective_pk_cols) != set(parent_decl_pks):
+                _add_diag(
+                    "SV_REVERSED_OR_MISMATCHED_PARENT_KEY",
+                    "error",
+                    f"Relationship '{rel_name}' references ({', '.join(effective_pk_cols)}) on '{rel['parent_alias']}', which does not match its declared PRIMARY KEY ({', '.join(parent_decl_pks)}).",
+                )
+
+        # Check FK columns exist on child
+        c_phys = alias_to_store_cols.get(c_alias, set())
+        for fc in fk_cols:
+            if c_phys and fc not in c_phys:
+                _add_diag(
+                    "SV_UNKNOWN_COLUMN",
+                    "error",
+                    f"Relationship '{rel_name}' FK column '{fc}' does not exist on child table '{table_aliases[c_alias]['table']}'.",
+                )
+
+        rel_graph[c_alias].add(p_alias)
+
+    # Detect directed cycles in rel_graph
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _dfs_cycle(node_a: str) -> bool:
+        visiting.add(node_a)
+        for nxt in rel_graph.get(node_a, set()):
+            if nxt in visiting:
+                return True
+            if nxt not in visited and _dfs_cycle(nxt):
+                return True
+        visiting.remove(node_a)
+        visited.add(node_a)
+        return False
+
+    for a_key in list(rel_graph.keys()):
+        if a_key not in visited and _dfs_cycle(a_key):
+            _add_diag(
+                "SV_RELATIONSHIP_CYCLE",
+                "error",
+                f"Directed cycle detected in RELATIONSHIPS involving alias '{a_key}'.",
+            )
+            break
+
+    # Validate column references in FACTS, DIMENSIONS, and METRICS
+    def _check_expr_columns(clause_kind: str, item_name: str, expr_sql: str, default_alias: str = "") -> None:
+        try:
+            ast = sqlglot.parse_one(expr_sql, read="snowflake")
+        except Exception as exc:
+            _add_diag(
+                "SV_EXPRESSION_SYNTAX_ERROR",
+                "error",
+                f"Invalid SQL expression in {clause_kind} '{item_name}': {expr_sql} ({exc})",
+            )
+            return
+
+        if clause_kind == "METRICS":
+            aggs = list(ast.find_all((exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Count)))
+            if not aggs:
+                _add_diag(
+                    "SV_UNAGGREGATED_METRIC",
+                    "error",
+                    f"Metric '{item_name}' expression '{expr_sql}' must use an aggregate function (SUM, COUNT, AVG, MIN, MAX).",
+                )
+            for avg_node in ast.find_all(exp.Avg):
+                inner_sql = avg_node.sql(dialect="snowflake").lower()
+                if any(r_tok in inner_sql for r_tok in ("nrr", "grr", "ratio", "rate", "pct", "margin")):
+                    _add_diag(
+                        "SV_NON_ADDITIVE_RATIO_AVERAGING",
+                        "error",
+                        f"Metric '{item_name}' averages a ratio/rate column ('{avg_node.sql(dialect='snowflake')}'); use ratio-of-sums SUM(num)/NULLIF(SUM(den), 0).",
+                    )
+
+        for col in ast.find_all(exp.Column):
+            c_name = col.name.lower()
+            t_qual = col.table.lower() if col.table else default_alias.lower()
+            if not c_name:
+                continue
+            if t_qual:
+                if t_qual not in table_aliases:
+                    _add_diag(
+                        "SV_UNDECLARED_TABLE_ALIAS",
+                        "error",
+                        f"{clause_kind} '{item_name}' references undeclared table alias '{t_qual}' in '{col.sql(dialect='snowflake')}'.",
+                    )
+                    continue
+                valid_cols = alias_to_store_cols.get(t_qual, set()) | logical_facts_by_alias.get(t_qual, set())
+                if valid_cols and c_name not in valid_cols:
+                    _add_diag(
+                        "SV_UNKNOWN_COLUMN",
+                        "error",
+                        f"{clause_kind} '{item_name}' references unknown column '{col.sql(dialect='snowflake')}' (not found on '{table_aliases[t_qual]['table']}').",
+                    )
+            else:
+                all_valid = set()
+                for a_k in table_aliases:
+                    all_valid |= alias_to_store_cols.get(a_k, set()) | logical_facts_by_alias.get(a_k, set())
+                if all_valid and c_name not in all_valid:
+                    _add_diag(
+                        "SV_UNKNOWN_COLUMN",
+                        "error",
+                        f"{clause_kind} '{item_name}' references unknown column '{c_name}'.",
+                    )
+
+    for f_item in facts_list:
+        _check_expr_columns("FACTS", f_item["name"], f_item["expr"], default_alias=f_item["alias"])
+
+    for cn in child_nodes:
+        if cn.kind == "dimension":
+            _check_expr_columns("DIMENSIONS", cn.name, cn.formula)
+        elif cn.kind == "measure":
+            _check_expr_columns("METRICS", cn.name, cn.formula)
+
+    # Check required eligibility predicates (either explicit or from legacy reporting views in the store)
+    effective_predicates: list[str] = list(required_predicates or [])
+    if not effective_predicates:
+        lv_rows = store.rows("SELECT * FROM nodes WHERE kind = 'model'")
+        for r in lv_rows:
+            m = store._row_to_node(r)
+            if ("view" in m.file_path.lower() or m.name.lower().startswith(("v_", "vw_", "rpt_"))) and not m.metadata.get("ddl_table"):
+                effective_predicates.extend(m.filters)
+
+    if effective_predicates:
+        combined_mart_filters = " ".join(
+            f for flist in alias_to_model_filters.values() for f in flist
+        ).lower()
+        # Strip any illegal top-level WHERE before checking whether the Semantic View legitimately preserves predicates inside FACTS/METRICS
+        sv_without_top_where = re.sub(r"\)\s*WHERE\b[\s\S]*$", ")", raw_sql, flags=re.IGNORECASE).lower()
+        for req_pred in effective_predicates:
+            req_low = req_pred.lower()
+            # Also check individual conjuncts split by AND
+            conjuncts = [c.strip() for c in re.split(r"\bAND\b", req_low, flags=re.IGNORECASE) if c.strip()]
+            for conj in conjuncts:
+                # Normalize table alias prefix (e.g., a.is_test_account -> is_test_account)
+                norm_conj = re.sub(r"\b[a-z0-9_]+\.", "", conj).strip()
+                if norm_conj and norm_conj not in combined_mart_filters and norm_conj not in sv_without_top_where:
+                    _add_diag(
+                        "SV_DROPPED_ELIGIBILITY_FILTER",
+                        "error",
+                        f"Required row-eligibility predicate '{conj}' is neither enforced in the underlying dbt mart nor in conditional Semantic View expressions.",
+                    )
+
+    errors = [d for d in diagnostics if d["severity"] == "error"]
+    return {
+        "valid": len(errors) == 0,
+        "view_name": v_node.name,
+        "tables": list(table_aliases.values()),
+        "relationships": relationships,
+        "facts": facts_list,
+        "diagnostics": diagnostics,
+        "issues": diagnostics,
+    }
+
+
+def validate_cortex_yaml(
+    store: DataGraphStore,
+    raw_yaml: str | Path,
+    *,
+    file_path: str = "<inline>",
+) -> dict[str, Any]:
+    """Validate Cortex Analyst semantic model YAML for duplicate keys, symbol grounding, and PII metadata leaks."""
+    if isinstance(raw_yaml, Path):
+        if file_path == "<inline>":
+            file_path = str(raw_yaml)
+        raw_yaml = raw_yaml.read_text(encoding="utf-8")
+
+    diagnostics: list[dict[str, str]] = []
+
+    def _add_diag(code: str, severity: str, message: str) -> None:
+        diagnostics.append(
+            {
+                "code": code,
+                "severity": severity,
+                "file_path": file_path,
+                "message": message,
+            }
+        )
+
+    try:
+        doc = yaml.safe_load(raw_yaml) or {}
+    except Exception as exc:
+        _add_diag("SV_YAML_SYNTAX_ERROR", "error", f"Invalid YAML syntax: {exc}")
+        return {"valid": False, "diagnostics": diagnostics, "issues": diagnostics}
+
+    if not isinstance(doc, dict):
+        _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Root of Cortex YAML must be a mapping.")
+        return {"valid": False, "diagnostics": diagnostics, "issues": diagnostics}
+
+    # Scan sample_values, verified_queries, and column grounding against store
+    for tbl in doc.get("tables") or []:
+        if not isinstance(tbl, dict):
+            continue
+        base_tbl = tbl.get("base_table") or {}
+        phys_table = str(base_tbl.get("table") or tbl.get("name") or "")
+        store_cols: set[str] = set()
+        if phys_table:
+            m_rows = store.rows(
+                "SELECT * FROM nodes WHERE kind IN ('model', 'source') AND LOWER(name) = LOWER(?)",
+                (phys_table,),
+            )
+            for mr in m_rows:
+                m_node = store._row_to_node(mr)
+                for dc in m_node.metadata.get("ddl_columns", []):
+                    store_cols.add(str(dc["name"]).lower())
+                c_rows = store.rows(
+                    "SELECT name FROM nodes WHERE kind = 'column' AND file_path = ?",
+                    (m_node.file_path,),
+                )
+                for cr in c_rows:
+                    store_cols.add(str(cr["name"]).lower())
+
+        for section in ("dimensions", "time_dimensions", "measures", "metrics", "facts"):
+            for col_item in tbl.get(section) or []:
+                if not isinstance(col_item, dict):
+                    continue
+                c_name = str(col_item.get("name", ""))
+                c_expr = str(col_item.get("expr") or c_name)
+                if store_cols and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c_expr.strip()):
+                    if c_expr.strip().lower() not in store_cols:
+                        _add_diag(
+                            "SV_CORTEX_UNKNOWN_COLUMN",
+                            "error",
+                            f"Cortex YAML {section} '{c_name}' references column '{c_expr}' which does not exist on table '{phys_table}'.",
+                        )
+                is_pii, pii_tag = is_pii_column_name(c_name)
+                for sv in col_item.get("sample_values") or []:
+                    sv_str = str(sv)
+                    if _EMAIL_LITERAL_RE.search(sv_str) or _SSN_LITERAL_RE.search(sv_str) or is_pii:
+                        _add_diag(
+                            "SV_METADATA_PII_LEAK",
+                            "error",
+                            f"PII leak in sample_values for '{c_name}' ('{sv_str}'): Snowflake masking policies do not mask YAML sample_values metadata.",
+                        )
+
+    for vq in doc.get("verified_queries") or []:
+        if not isinstance(vq, dict):
+            continue
+        q_sql = str(vq.get("sql", ""))
+        if _EMAIL_LITERAL_RE.search(q_sql) or _SSN_LITERAL_RE.search(q_sql):
+            _add_diag(
+                "SV_METADATA_PII_LEAK",
+                "error",
+                f"PII literal found in verified_queries SQL for '{vq.get('name') or vq.get('question')}'.",
+            )
+
+    errors = [d for d in diagnostics if d["severity"] == "error"]
+    return {
+        "valid": len(errors) == 0,
+        "diagnostics": diagnostics,
+        "issues": diagnostics,
+    }
+
+
+def build_migration_slice(
+    store: DataGraphStore,
+    *,
+    target_view: str = "SV_MIGRATED_ANALYTICS",
+    target_tables: list[str] | None = None,
+    fmt: str = "xml",
+) -> dict[str, Any]:
+    """Build a bounded <migration_slice> containing physical tables, PKs, cycle-free FK relationships, legacy view filters, and metric formulas."""
+    model_rows = store.rows("SELECT * FROM nodes WHERE kind = 'model' ORDER BY name")
+    models = [store._row_to_node(r) for r in model_rows]
+    if target_tables:
+        wanted = {t.lower() for t in target_tables}
+        models = [m for m in models if m.name.lower() in wanted or m.qualified_name.lower() in wanted]
+
+    physical_tables: list[dict[str, Any]] = []
+    legacy_views: list[dict[str, Any]] = []
+    relationships: list[dict[str, Any]] = []
+    used_aliases: set[str] = set()
+    table_to_alias: dict[str, str] = {}
+
+    for m in models:
+        is_legacy_view = "view" in m.file_path.lower() or m.name.lower().startswith(("v_", "vw_", "rpt_"))
+        if is_legacy_view and not m.metadata.get("ddl_table"):
+            col_rows = store.rows(
+                "SELECT name, formula FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
+                (m.file_path,),
+            )
+            legacy_views.append(
+                {
+                    "name": m.name,
+                    "file": m.file_path,
+                    "grain": m.grain,
+                    "filters": list(m.filters),
+                    "joins": list(m.joins),
+                    "columns": [
+                        {"name": str(r["name"]), "expr": str(r["formula"] or "")}
+                        for r in col_rows
+                    ],
+                }
+            )
+            continue
+
+        # Generate clean unambiguous alias
+        base_alias = "".join(part[0] for part in m.name.lower().split("_") if part) or m.name[:3].lower()
+        if len(base_alias) < 2:
+            base_alias = m.name[:3].lower()
+        alias = base_alias
+        idx = 2
+        while alias in used_aliases:
+            alias = f"{base_alias}{idx}"
+            idx += 1
+        used_aliases.add(alias)
+        table_to_alias[m.name.lower()] = alias
+
+        col_rows = store.rows(
+            "SELECT name, formula, data_type, pii_tag FROM nodes WHERE kind = 'column' AND file_path = ? AND LOWER(qualified_name) LIKE LOWER(?) ORDER BY rowid",
+            (m.file_path, f"{m.name}.%"),
+        )
+        if not col_rows:
+            col_rows = store.rows(
+                "SELECT name, formula, data_type, pii_tag FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
+                (m.file_path,),
+            )
+        cols = [
+            {
+                "name": str(r["name"]),
+                "type": str(r["data_type"] or ""),
+                "expr": str(r["formula"] or ""),
+                "pii_tag": str(r["pii_tag"] or ""),
+            }
+            for r in col_rows
+        ]
+        physical_tables.append(
+            {
+                "alias": alias,
+                "name": m.name,
+                "qualified_name": m.qualified_name,
+                "primary_key": m.primary_key or m.grain or "",
+                "filters": list(m.filters),
+                "columns": cols,
+                "foreign_keys": m.metadata.get("foreign_keys", []),
+            }
+        )
+
+    # Extract cycle-free child(FK) -> parent(PK) relationships
+    for pt in physical_tables:
+        c_alias = pt["alias"]
+        for fk in pt.get("foreign_keys", []):
+            if fk.get("is_self_reference"):
+                continue
+            p_tbl = str(fk.get("parent_table", "")).lower()
+            p_alias = table_to_alias.get(p_tbl)
+            if not p_alias:
+                continue
+            fk_cols = fk.get("fk_columns", [])
+            pk_cols = fk.get("pk_columns", [])
+            rel_name = f"{pt['name'].lower()}_to_{p_tbl}"
+            relationships.append(
+                {
+                    "name": rel_name,
+                    "child_alias": c_alias,
+                    "child_table": pt["name"],
+                    "fk_columns": ", ".join(fk_cols),
+                    "parent_alias": p_alias,
+                    "parent_table": fk.get("parent_table", ""),
+                    "pk_columns": ", ".join(pk_cols),
+                }
+            )
+
+    payload = {
+        "target_view": target_view,
+        "physical_tables": physical_tables,
+        "relationships": relationships,
+        "legacy_views": legacy_views,
+    }
+
+    if fmt == "json":
+        payload["rendered"] = json.dumps(payload, indent=2)
+        return payload
+
+    lines = [f'<migration_slice target_view={_xml_attr(target_view)}>']
+    lines.append("  <compiler_invariants>")
+    lines.append("    <rule code=\"SV_NO_TOP_LEVEL_WHERE\">Never place a top-level WHERE clause on CREATE SEMANTIC VIEW; enforce eligibility predicates in governed dbt marts or conditional CASE WHEN facts/metrics.</rule>")
+    lines.append("    <rule code=\"SV_MANY_TO_ONE_RELATIONSHIPS\">Every RELATIONSHIPS entry must point from child_alias (fk_cols) REFERENCES parent_alias (pk_cols) where parent_alias declares PRIMARY KEY (pk_cols) in TABLES and contains no self-references or cycles.</rule>")
+    lines.append("    <rule code=\"SV_RATIO_OF_SUMS\">Non-additive metrics (NRR, GRR, margin, conversion rate) must be expressed as SUM(numerator) / NULLIF(SUM(denominator), 0), never AVG(ratio).</rule>")
+    lines.append("  </compiler_invariants>")
+
+    lines.append("  <candidate_tables>")
+    for pt in physical_tables:
+        col_summary = ", ".join(
+            f"{c['name']}:{c['type']}" if c["type"] else c["name"]
+            for c in pt["columns"]
+        )
+        filters_attr = f' governed_filters={_xml_attr("; ".join(pt["filters"]))}' if pt["filters"] else ""
+        lines.append(
+            f'    <table alias={_xml_attr(pt["alias"])} qualified_name={_xml_attr(pt["qualified_name"])} '
+            f'primary_key={_xml_attr(pt["primary_key"])}{filters_attr} columns={_xml_attr(col_summary)} />'
+        )
+    lines.append("  </candidate_tables>")
+
+    lines.append("  <verified_relationships>")
+    for r in relationships:
+        ddl_str = f"{r['name']} AS {r['child_alias']} ({r['fk_columns']}) REFERENCES {r['parent_alias']} ({r['pk_columns']})"
+        lines.append(
+            f'    <relationship ddl={_xml_attr(ddl_str)} />'
+        )
+    lines.append("  </verified_relationships>")
+
+    if legacy_views:
+        lines.append("  <legacy_reporting_views_to_migrate>")
+        for lv in legacy_views:
+            lines.append(
+                f'    <legacy_view name={_xml_attr(lv["name"])} file={_xml_attr(lv["file"])} '
+                f'grain={_xml_attr(lv["grain"])} mandatory_where={_xml_attr("; ".join(lv["filters"]))}>'
+            )
+            for c in lv["columns"]:
+                lines.append(f'      <projection name={_xml_attr(c["name"])} expr={_xml_attr(c["expr"])} />')
+            lines.append("    </legacy_view>")
+        lines.append("  </legacy_reporting_views_to_migrate>")
+
+    lines.append("</migration_slice>")
+    payload["rendered"] = "\n".join(lines)
+    return payload

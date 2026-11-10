@@ -1,0 +1,443 @@
+{
+  "benchmark": "mysql_dbt_snowflake_cortex_migration_bench_v1",
+  "tasks_count": 6,
+  "models": {
+    "claude-haiku-5-5": {
+      "baseline": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1230,
+          "elapsed_s": 16.27,
+          "issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "passed": false,
+          "sentinel_value": 300.0,
+          "context_tokens": 1182,
+          "elapsed_s": 17.36,
+          "issues": [
+            "SV_EXPRESSION_SYNTAX_ERROR"
+          ]
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1154,
+          "elapsed_s": 18.45,
+          "issues": [
+            "SV_UNKNOWN_TABLE",
+            "SV_UNKNOWN_COLUMN",
+            "SV_UNKNOWN_COLUMN",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1180,
+          "elapsed_s": 21.46,
+          "issues": [
+            "SV_EXPRESSION_SYNTAX_ERROR",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "passed": false,
+          "sentinel_value": 1500.0,
+          "context_tokens": 588,
+          "elapsed_s": 15.05,
+          "issues": [
+            "SV_SELF_REFERENTIAL_RELATIONSHIP",
+            "SV_SELF_REFERENTIAL_RELATIONSHIP"
+          ]
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1216,
+          "elapsed_s": 15.67,
+          "issues": [
+            "SV_MISSING_VERIFIED_QUERY"
+          ]
+        }
+      ],
+      "with_datagraph_slicer": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 450,
+          "elapsed_s": 19.89,
+          "issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 566,
+          "elapsed_s": 20.68,
+          "issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 481,
+          "elapsed_s": 13.89,
+          "issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 425,
+          "elapsed_s": 17.57,
+          "issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 585,
+          "elapsed_s": 16.96,
+          "issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 425,
+          "elapsed_s": 21.68,
+          "issues": []
+        }
+      ]
+    },
+    "claude-sonnet-5-5": {
+      "baseline": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1230,
+          "elapsed_s": 18.31,
+          "issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1182,
+          "elapsed_s": 20.34,
+          "issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 1154,
+          "elapsed_s": 15.16,
+          "issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1180,
+          "elapsed_s": 17.97,
+          "issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 588,
+          "elapsed_s": 15.42,
+          "issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1216,
+          "elapsed_s": 26.15,
+          "issues": [
+            "SV_VQ_EXECUTION_ERROR"
+          ]
+        }
+      ],
+      "with_datagraph_slicer": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 450,
+          "elapsed_s": 10.36,
+          "issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 566,
+          "elapsed_s": 17.54,
+          "issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 481,
+          "elapsed_s": 10.57,
+          "issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 425,
+          "elapsed_s": 11.21,
+          "issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 585,
+          "elapsed_s": 8.81,
+          "issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 425,
+          "elapsed_s": 31.34,
+          "issues": []
+        }
+      ]
+    },
+    "claude-opus-5-5": {
+      "baseline": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1230,
+          "elapsed_s": 24.99,
+          "issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1182,
+          "elapsed_s": 25.08,
+          "issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 1154,
+          "elapsed_s": 26.09,
+          "issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1180,
+          "elapsed_s": 32.73,
+          "issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "passed": false,
+          "sentinel_value": 1500.0,
+          "context_tokens": 588,
+          "elapsed_s": 27.95,
+          "issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER"
+          ]
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1216,
+          "elapsed_s": 40.04,
+          "issues": [
+            "SV_VQ_EXECUTION_ERROR"
+          ]
+        }
+      ],
+      "with_datagraph_slicer": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 450,
+          "elapsed_s": 34.2,
+          "issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 566,
+          "elapsed_s": 25.57,
+          "issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 481,
+          "elapsed_s": 18.36,
+          "issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 425,
+          "elapsed_s": 43.01,
+          "issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 585,
+          "elapsed_s": 35.48,
+          "issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 425,
+          "elapsed_s": 55.71,
+          "issues": []
+        }
+      ]
+    },
+    "codex": {
+      "baseline": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1230,
+          "elapsed_s": 16.78,
+          "issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1182,
+          "elapsed_s": 22.59,
+          "issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1154,
+          "elapsed_s": 30.72,
+          "issues": [
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1180,
+          "elapsed_s": 22.92,
+          "issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 588,
+          "elapsed_s": 33.84,
+          "issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1216,
+          "elapsed_s": 37.88,
+          "issues": [
+            "SV_MISSING_VERIFIED_QUERY"
+          ]
+        }
+      ],
+      "with_datagraph_slicer": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 450,
+          "elapsed_s": 47.38,
+          "issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 566,
+          "elapsed_s": 19.17,
+          "issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 481,
+          "elapsed_s": 13.33,
+          "issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 425,
+          "elapsed_s": 16.71,
+          "issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 585,
+          "elapsed_s": 14.07,
+          "issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 425,
+          "elapsed_s": 47.9,
+          "issues": []
+        }
+      ]
+    }
+  }
+}

@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-We evaluated `datagraph-slicer` across four models (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, and OpenAI `codex`) on two reproducible benchmark tracks:
+We evaluated `datagraph-slicer` across four models (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, and OpenAI `codex`) on three reproducible benchmark tracks:
 
 1. **Track 1 — Warehouse Engineering A/B (`dbt-labs/ade-bench`)**:
    - **Suite**: 6 `helixops_saas` dbt tasks (`helixops_saas001`, `002`, `003`, `006`, `008`, `013`) spanning `easy`, `medium`, and `hard` difficulty tiers on native local `dbt-duckdb` (`TZ=UTC`, verified 100% pass with `sage` reference solutions).
@@ -10,6 +10,10 @@ We evaluated `datagraph-slicer` across four models (`claude-haiku-5-5`, `claude-
 2. **Track 2 — Semantic Layer & Metric Governance A/B (`semantic-slice` + `dbt-labs/dbt-llm-sl-bench`)**:
    - **Suite**: 5 enterprise semantic SQL tasks testing non-additive ratio-of-sums formulas (`nrr`, `grr`), ERP GL reconciliation (`revenue_usd`), and grain/invariant compliance.
    - **Conditions**: `baseline_full_catalog` (`5,582` tokens of multi-view Semantic View DDLs + dbt models) vs. `with_datagraph_slice` (`datagraph-slicer slice --format xml --max-tokens 600`, averaging `182` tokens — a **96.7% context reduction**).
+3. **Track 3 — End-to-End Database $\rightarrow$ Snowflake Semantic View & Cortex Analyst Migration A/B (`run_migration_suite_bench.py`, Codex Astra `gpt-6-astra` Spec)**:
+   - **Suite**: 6 database-to-Semantic-View migration tasks (`M01`–`M06`) spanning MySQL 8.0 CDC replication (`TINYINT(1)`, composite tenant keys, soft deletes), 1:N payment retry fan-out prevention (`300.0` vs `600.0`), multi-currency FX conversion (`220.0` vs `200.0`), NRR ratio-of-sums vs. top-level `WHERE` traps (`0.96` vs `1.23`), `ACME_enhanced.ddl` P&C Insurance migration (`SV_ACME_INSURANCE`), and Cortex Analyst YAML + PII metadata leak prevention (`SV_METADATA_PII_LEAK`).
+   - **Grader**: 5-Layer Deterministic Offline Grader (AST & symbol binding, Snowflake Semantic View compiler rules `SV_*`, PK/FK relationship DAG & composite key verification, relation-bound formula/predicate equivalence, and DuckDB numerical sentinel execution).
+   - **Conditions**: `baseline` (raw MySQL/Snowflake DDLs + legacy reporting views, averaging `1,092` tokens) vs. `with_datagraph_slicer` (`datagraph-slicer scaffold` `<migration_slice>` averaging `489` tokens — **-55.2% context reduction** — plus deterministic `datagraph-slicer validate` compiler gate).
 
 ---
 
@@ -65,13 +69,44 @@ We evaluated `datagraph-slicer` across four models (`claude-haiku-5-5`, `claude-
 
 ---
 
-## 4. Key Empirical Takeaways
+## 4. Track 3 Results: End-to-End Database $\rightarrow$ Snowflake Semantic View & Cortex Migration A/B
+
+| Model | Condition | Tasks Passed (5-Layer Grader + DuckDB Sentinels) | Avg Context Tokens | Total Wall-Clock Time | Baseline Failure Modes Caught & Eliminated by `datagraph-slicer` |
+|---|---|---:|---:|---:|---|
+| `claude-haiku-5-5` | `baseline` | `1/6` (`16.7%`) | `1,092` | `104.26s` | `SV_SELF_REFERENTIAL_RELATIONSHIP`, `SV_UNKNOWN_TABLE`, `SV_UNKNOWN_COLUMN`, `SV_EXPRESSION_SYNTAX_ERROR`, `SV_MISSING_VERIFIED_QUERY`, `SV_SENTINEL_EXECUTION_FAILURE` |
+| `claude-haiku-5-5` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`489` (`-55.2%`)** | `110.67s` | **0 issues (`100%` pass across all 6 tasks)** |
+| `claude-sonnet-5-5` | `baseline` | `5/6` (`83.3%`) | `1,092` | `113.35s` | `SV_VQ_EXECUTION_ERROR` on `M06` Cortex YAML |
+| `claude-sonnet-5-5` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`489` (`-55.2%`)** | **`89.83s` (`-20.7%`)** | **0 issues (`100%` pass across all 6 tasks)** |
+| `claude-opus-5-5` | `baseline` | `3/6` (`50.0%`) | `1,092` | `176.88s` | `SV_DROPPED_ELIGIBILITY_FILTER` (`M01`, `M05`), `SV_VQ_EXECUTION_ERROR` (`M06`), `SV_SENTINEL_EXECUTION_FAILURE` |
+| `claude-opus-5-5` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`489` (`-55.2%`)** | `212.33s` | **0 issues (`100%` pass across all 6 tasks)** |
+| `codex` | `baseline` | `4/6` (`66.7%`) | `1,092` | `164.73s` | `SV_SENTINEL_EXECUTION_FAILURE` (`M03` FX conversion), `SV_MISSING_VERIFIED_QUERY` (`M06`) |
+| `codex` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`489` (`-55.2%`)** | **`158.56s` (`-3.7%`)** | **0 issues (`100%` pass across all 6 tasks)** |
+
+### Per-Task Breakdown (`run_migration_suite_bench.py`)
+
+| Task ID | Migration Scenario & Sentinel Invariant | `claude-haiku-5-5` (`base` $\rightarrow$ `slicer`) | `claude-sonnet-5-5` (`base` $\rightarrow$ `slicer`) | `claude-opus-5-5` (`base` $\rightarrow$ `slicer`) | `codex` (`base` $\rightarrow$ `slicer`) |
+|---|---|---|---|---|---|
+| `M01_mysql_cdc_staging_survival` | MySQL 8.0 CDC `orders` + `accounts` $\rightarrow$ `SV_ACTIVE_ORDERS` (`300.00` USD sentinel; exclude soft-deleted/voided/test rows) | PASS $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** | FAIL (`SV_DROPPED_ELIGIBILITY_FILTER`) $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** |
+| `M02_payment_attempts_fanout_bridge` | 1:N `payment_attempts` vs `orders` $\rightarrow$ `SV_ORDER_PAYMENTS` (`300.00` vs `600.00` retry fan-out trap) | FAIL (`SV_EXPRESSION_SYNTAX_ERROR`) $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** |
+| `M03_multi_currency_fx_normalization` | Multi-currency `subtotal_cents` + `DIM_FX_RATES` $\rightarrow$ `SV_GLOBAL_BILLING` (`220.00` vs `200.00` unnormalized cents trap) | FAIL (`SV_UNKNOWN_COLUMN`) $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** | FAIL (`SV_SENTINEL_EXECUTION_FAILURE`) $\rightarrow$ **PASS** |
+| `M04_nrr_ratio_of_sums_and_top_level_where` | Legacy `v_exec_retention` $\rightarrow$ `SV_EXEC_RETENTION` (`0.9600` ratio-of-sums vs `1.2300` `AVG` trap; no top-level `WHERE`) | FAIL (`SV_SENTINEL_EXECUTION_FAILURE`) $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** |
+| `M05_acme_insurance_ddl_to_semantic_view` | `ACME_enhanced.ddl` (`CUSTOMERS`, `POLICIES`, `AGENTS`, `CLAIMS`, `PAYMENTS`) $\rightarrow$ `SV_ACME_INSURANCE` (`1500.00` sentinel; no self-FKs) | FAIL (`SV_SELF_REFERENTIAL_RELATIONSHIP`) $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** | FAIL (`SV_DROPPED_ELIGIBILITY_FILTER`) $\rightarrow$ **PASS** | PASS $\rightarrow$ **PASS** |
+| `M06_cortex_analyst_yaml_pii_and_verified_queries` | Physical tables $\rightarrow$ Cortex Analyst YAML (`0.9600` Verified Query sentinel; zero `SV_METADATA_PII_LEAK`) | FAIL (`SV_MISSING_VERIFIED_QUERY`) $\rightarrow$ **PASS** | FAIL (`SV_VQ_EXECUTION_ERROR`) $\rightarrow$ **PASS** | FAIL (`SV_VQ_EXECUTION_ERROR`) $\rightarrow$ **PASS** | FAIL (`SV_MISSING_VERIFIED_QUERY`) $\rightarrow$ **PASS** |
+
+---
+
+## 5. Key Empirical Takeaways
 
 1. **Lightweight Model Uplift (`claude-haiku-5-5` Matches `claude-opus-5-5` at 28.7x Lower Cost)**:
    - On Track 1 (`dbt-labs/ade-bench`), `claude-haiku-5-5` with `datagraph-slicer` improves from `5/6` (`83.3%`) to **`6/6` (`100.0%`)**, cutting wall-clock time by **-43.6%** (`365.77s` $\rightarrow$ `206.13s`), total input tokens by **-35.7%**, and cost by **-21.9%** (`\$0.1162` vs. `\$3.3330` for baseline `claude-opus-5-5`).
    - On Track 2 (`semantic-slice`), `claude-haiku-5-5` jumps from **`20.0%` (`1/5`)** with the full catalog (`5,582` tokens) to **`100.0%` (`5/5`)** with `<semantic_slice>` (`182` tokens). Without `datagraph-slicer`, `claude-haiku-5-5` hallucinated `customer_segment` from unrelated views in the catalog and queried non-additive measures (`nrr`, `grr`) as flat columns instead of expanding their `SUM(...) / SUM(...)` formulas.
-2. **Upstream Reuse Discovery (`helixops_saas006`)**:
+   - On Track 3 (`run_migration_suite_bench.py`), `claude-haiku-5-5` jumps from **`16.7%` (`1/6`)** in `baseline` to **`100.0%` (`6/6`)** with `datagraph-slicer` (`scaffold` + `validate`).
+2. **Eliminating Database-to-Semantic-View Migration Traps (`Track 3`)**:
+   - When migrating raw MySQL/Snowflake DDLs and legacy SQL reporting views into Snowflake Native Semantic Views (`CREATE OR REPLACE SEMANTIC VIEW`) and Cortex Analyst YAML without `datagraph-slicer`, **not a single model achieved 100% in `baseline`** (`claude-haiku-5-5`: `1/6`, `claude-opus-5-5`: `3/6`, `codex`: `4/6`, `claude-sonnet-5-5`: `5/6`).
+   - Common baseline failure modes included copying self-referential foreign keys (`CUSTOMERS.REFERRAL_CUSTOMER_ID`, `AGENTS.SUPERVISOR_ID`) directly into `RELATIONSHIPS` (`SV_SELF_REFERENTIAL_RELATIONSHIP`), dropping legacy `WHERE` eligibility filters (`SV_DROPPED_ELIGIBILITY_FILTER`) because `CREATE SEMANTIC VIEW` has no top-level `WHERE` clause, failing to multiply local cents by FX rates across joined tables (`SV_SENTINEL_EXECUTION_FAILURE`), and omitting or miswriting Cortex Analyst `verified_queries`.
+   - With `datagraph-slicer scaffold` (`<migration_slice>`) and `datagraph-slicer validate`, **all 4 models (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, and `codex`) achieved `6/6` (`100.0%`)** while reducing schema prompt context by **-55.2%** (`1,092` $\rightarrow$ `489` tokens).
+3. **Upstream Reuse Discovery (`helixops_saas006`)**:
    - Task `helixops_saas006` requires adding MRR to `mart_account_360` by reusing `effective_monthly_value_usd` already computed in `int_account_billing_snapshot` (which itself derives from `int_subscription_history`), rather than recalculating from `list_price_usd`.
    - Both `claude-haiku-5-5` and `claude-sonnet-5-5` **failed** `helixops_saas006` in `baseline` (`96.48s` and `30.46s`), whereas with `datagraph-slicer` (`<upstream_dependencies>` + column lists), **both passed `3/3` tests on the first try** (`claude-sonnet-5-5` in `3` turns / `14.52s`; `claude-haiku-5-5` in `10` turns / `33.97s`).
-3. **Consistent Turn & Latency Reduction Across Frontier Models**:
+4. **Consistent Turn & Latency Reduction Across Frontier Models**:
    - Even when frontier models (`claude-sonnet-5-5`, `claude-opus-5-5`, `codex`) already achieve high pass rates, `datagraph-slicer` eliminates multi-file SQL exploration turns — reducing `claude-sonnet-5-5` turns by **-42.9%** (`42` $\rightarrow$ `24`) and wall-clock time by **-40.6%**, and reducing `codex` turns by **-21.8%** (`55` $\rightarrow$ `43`) and wall-clock time by **-15.8%**.

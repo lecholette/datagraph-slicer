@@ -38,6 +38,19 @@ Static data warehouse, `dbt`, and Snowflake Semantic View graph slicer: bounded 
 | `codex` | `baseline_full_catalog` | `4/5` (`80.0%`) | `5,582` | `718` | `49.78s` |
 | `codex` | **`with_datagraph_slice`** | **`5/5` (`100.0%`)** | **`182` (`-96.7%`)** | **`530` (`-26.2%`)** | **`39.45s` (`-20.8%`)** |
 
+### Track 3: End-to-End Database $\rightarrow$ Snowflake Semantic View & Cortex Migration A/B (`M01`–`M06`)
+
+| Model | Condition | Tasks Passed (5-Layer Grader + DuckDB Sentinels) | Avg Context Tokens | Total Wall-Clock Time | Baseline Failure Modes Eliminated |
+|---|---|---:|---:|---:|---|
+| `claude-haiku-5-5` | `baseline` | `1/6` (`16.7%`) | `1,092` | `104.26s` | `SV_SELF_REFERENTIAL_RELATIONSHIP`, `SV_UNKNOWN_COLUMN`, `SV_MISSING_VERIFIED_QUERY`, `SV_SENTINEL_EXECUTION_FAILURE` |
+| `claude-haiku-5-5` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`489` (`-55.2%`)** | `110.67s` | **0 issues (`100%` pass)** |
+| `claude-sonnet-5-5` | `baseline` | `5/6` (`83.3%`) | `1,092` | `113.35s` | `SV_VQ_EXECUTION_ERROR` |
+| `claude-sonnet-5-5` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`489` (`-55.2%`)** | **`89.83s` (`-20.7%`)** | **0 issues (`100%` pass)** |
+| `claude-opus-5-5` | `baseline` | `3/6` (`50.0%`) | `1,092` | `176.88s` | `SV_DROPPED_ELIGIBILITY_FILTER`, `SV_VQ_EXECUTION_ERROR`, `SV_SENTINEL_EXECUTION_FAILURE` |
+| `claude-opus-5-5` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`489` (`-55.2%`)** | `212.33s` | **0 issues (`100%` pass)** |
+| `codex` | `baseline` | `4/6` (`66.7%`) | `1,092` | `164.73s` | `SV_SENTINEL_EXECUTION_FAILURE` (FX conversion), `SV_MISSING_VERIFIED_QUERY` |
+| `codex` | **`with_datagraph_slicer`** | **`6/6` (`100.0%`)** | **`489` (`-55.2%`)** | **`158.56s` (`-3.7%`)** | **0 issues (`100%` pass)** |
+
 ## Quick Start (`examples/acme_warehouse`)
 
 ### 1. Index a dbt Project + Snowflake Semantic Views (`sync`)
@@ -87,3 +100,16 @@ Reports:
 datagraph-slicer delta --base origin/main --head HEAD --workspace examples/acme_warehouse --fail-on breaking
 ```
 Detects metric formula/denominator drift, grain changes, dropped `WHERE` filters, newly introduced unmasked PII columns, circular dbt `ref()` cycles, and forbidden layer dependencies (`staging` referencing `marts`).
+
+### 6. Database-to-Semantic-View Migration Slice (`scaffold` / `slice --purpose migration`)
+```bash
+datagraph-slicer scaffold --db /tmp/warehouse.sqlite --target-view SV_ORDER_REVENUE --format xml
+```
+Emits a bounded `<migration_slice>` containing Snowflake Semantic View compiler rules (`SV_NO_TOP_LEVEL_WHERE`, `SV_MANY_TO_ONE_RELATIONSHIPS`, `SV_RATIO_OF_SUMS`), candidate physical tables with composite `PRIMARY KEY`s, pre-verified cycle-free `RELATIONSHIPS` (`child (fk) REFERENCES parent (pk)`), and legacy reporting view `mandatory_where` predicates.
+
+### 7. Offline Snowflake Semantic View & Cortex YAML Validator (`validate`)
+```bash
+datagraph-slicer validate --db /tmp/warehouse.sqlite --semantic-view models/semantic_views/sv_finance_ir.sql
+datagraph-slicer validate --db /tmp/warehouse.sqlite --cortex-yaml models/semantic_views/cortex_finance_model.yaml
+```
+Deterministically checks `CREATE SEMANTIC VIEW` DDL and Cortex Analyst YAML against compiler and governance invariants (`SV_INVALID_TOP_LEVEL_WHERE`, `SV_INCOMPLETE_COMPOSITE_KEY`, `SV_SELF_REFERENTIAL_RELATIONSHIP`, `SV_RELATIONSHIP_CYCLE`, `SV_UNKNOWN_COLUMN`, `SV_NON_ADDITIVE_RATIO_AVERAGING`, `SV_DROPPED_ELIGIBILITY_FILTER`, `SV_METADATA_PII_LEAK`).
