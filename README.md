@@ -8,6 +8,7 @@ Static data warehouse, `dbt`, and Snowflake Semantic View graph slicer: bounded 
 - **Claude Fable 5.2 System Design Specification**: [`docs/fable_5_2_datagraph_slicer_design.md`](docs/fable_5_2_datagraph_slicer_design.md)
 - **Gemini Reflections — Benchmark Landscape**: [`docs/gemini_reflections_benchmarks_2026.md`](docs/gemini_reflections_benchmarks_2026.md)
 - **Multi-Model A/B Benchmark Results (`ade-bench` & `semantic-slice`)**: [`docs/multi_model_benchmark_results_2026.md`](docs/multi_model_benchmark_results_2026.md)
+- **Codex Astra (`gpt-6-astra`) Testing & Benchmark Plan (MySQL $\rightarrow$ dbt $\rightarrow$ Snowflake Semantic Views $\rightarrow$ Cortex)**: [`docs/codex_astra_mysql_dbt_snowflake_cortex_test_plan.md`](docs/codex_astra_mysql_dbt_snowflake_cortex_test_plan.md)
 
 ## Multi-Model A/B Benchmark Summary
 

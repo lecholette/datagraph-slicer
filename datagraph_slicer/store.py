@@ -51,7 +51,7 @@ def _read_git_revision_blobs(root: Path, revision: str) -> dict[str, bytes]:
             continue
         meta_part, _, rel_bytes = entry.partition(b"\t")
         rel = rel_bytes.decode("utf-8", errors="replace")
-        if not rel.endswith((".sql", ".yml", ".yaml", "manifest.json")):
+        if not rel.endswith((".sql", ".ddl", ".yml", ".yaml", "manifest.json")):
             continue
         parts = meta_part.decode("ascii", errors="ignore").split()
         if len(parts) < 3 or parts[1] != "blob":
@@ -78,7 +78,7 @@ def _scan_workspace_blobs(root: Path) -> dict[str, bytes]:
             for part in Path(rel).parts
         ):
             continue
-        if rel.endswith((".sql", ".yml", ".yaml", "manifest.json")):
+        if rel.endswith((".sql", ".ddl", ".yml", ".yaml", "manifest.json")):
             file_blobs[rel] = p.read_bytes()
     return file_blobs
 

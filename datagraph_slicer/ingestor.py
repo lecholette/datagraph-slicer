@@ -709,6 +709,7 @@ def parse_semantic_view_sql(
             upstream_tables.append((m_up.group(1).split(".")[-1], (m_up.group(2) or "").strip()))
 
     tables_block = _extract_balanced_block(raw_sql, "TABLES")
+    table_aliases: dict[str, dict[str, Any]] = {}
     for entry in _split_top_level_commas(tables_block):
         m_tbl = re.search(
             r"([A-Za-z0-9_]+)\s+AS\s+([A-Za-z0-9_.]+)(?:.*?PRIMARY\s+KEY\s*\(([^)]+)\))?",
@@ -716,12 +717,80 @@ def parse_semantic_view_sql(
             re.IGNORECASE | re.DOTALL,
         )
         if m_tbl:
-            _, full_tbl, pk_cols = m_tbl.group(1), m_tbl.group(2), (m_tbl.group(3) or "").strip()
+            alias, full_tbl, pk_cols = m_tbl.group(1).strip(), m_tbl.group(2).strip(), (m_tbl.group(3) or "").strip()
             short_tbl = full_tbl.split(".")[-1]
-            if not any(t == short_tbl for t, _ in upstream_tables):
-                upstream_tables.append((short_tbl, pk_cols))
-            if not grain and pk_cols:
-                grain = pk_cols
+            pk_list = [re.sub(r"\b(?:ASC|DESC)\b", "", c, flags=re.IGNORECASE).strip() for c in pk_cols.split(",") if c.strip()]
+            pk_clean = ", ".join(pk_list)
+            table_aliases[alias.lower()] = {
+                "alias": alias,
+                "table": short_tbl,
+                "qualified_table": full_tbl,
+                "pk_cols": pk_list,
+            }
+            if not any(t.lower() == short_tbl.lower() for t, _ in upstream_tables):
+                upstream_tables.append((short_tbl, pk_clean))
+            if not grain and pk_clean:
+                grain = pk_clean
+        else:
+            # Also support bare table name with PRIMARY KEY: `table_name PRIMARY KEY (col)`
+            m_bare = re.search(
+                r"^([A-Za-z0-9_.]+)(?:.*?PRIMARY\s+KEY\s*\(([^)]+)\))?",
+                entry.strip(),
+                re.IGNORECASE | re.DOTALL,
+            )
+            if m_bare:
+                full_tbl = m_bare.group(1).strip()
+                short_tbl = full_tbl.split(".")[-1]
+                pk_cols = (m_bare.group(2) or "").strip()
+                pk_list = [re.sub(r"\b(?:ASC|DESC)\b", "", c, flags=re.IGNORECASE).strip() for c in pk_cols.split(",") if c.strip()]
+                pk_clean = ", ".join(pk_list)
+                table_aliases[short_tbl.lower()] = {
+                    "alias": short_tbl,
+                    "table": short_tbl,
+                    "qualified_table": full_tbl,
+                    "pk_cols": pk_list,
+                }
+                if not any(t.lower() == short_tbl.lower() for t, _ in upstream_tables):
+                    upstream_tables.append((short_tbl, pk_clean))
+
+    relationships_block = _extract_balanced_block(raw_sql, "RELATIONSHIPS")
+    relationships: list[dict[str, Any]] = []
+    for entry in _split_top_level_commas(relationships_block):
+        m_rel = re.search(
+            r"([A-Za-z0-9_]+)\s+AS\s+([A-Za-z0-9_]+)\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_]+)(?:\s*\(([^)]+)\))?",
+            entry,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_rel:
+            rel_name = m_rel.group(1).strip()
+            child_alias = m_rel.group(2).strip()
+            fk_cols = [c.strip() for c in m_rel.group(3).split(",") if c.strip()]
+            parent_alias = m_rel.group(4).strip()
+            pk_cols = [c.strip() for c in (m_rel.group(5) or "").split(",") if c.strip()]
+            relationships.append(
+                {
+                    "name": rel_name,
+                    "child_alias": child_alias,
+                    "fk_cols": fk_cols,
+                    "parent_alias": parent_alias,
+                    "pk_cols": pk_cols,
+                }
+            )
+
+    facts_block = _extract_balanced_block(raw_sql, "FACTS")
+    facts_list: list[dict[str, str]] = []
+    for entry in _split_top_level_commas(facts_block):
+        m_fact = re.search(
+            r"([A-Za-z0-9_.]+)\s+AS\s+(.+?)(?=\s+WITH\s+SYNONYMS|\s+COMMENT\s*=|$)",
+            entry,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_fact:
+            raw_lhs = m_fact.group(1).strip()
+            fact_alias = raw_lhs.split(".")[0] if "." in raw_lhs else ""
+            fact_name = raw_lhs.split(".")[-1]
+            fact_expr = " ".join(m_fact.group(2).strip().split())
+            facts_list.append({"alias": fact_alias, "name": fact_name, "expr": fact_expr})
 
     child_nodes: list[DataNode] = []
     edges: list[DataEdge] = []
@@ -887,10 +956,209 @@ def parse_semantic_view_sql(
         sql_text=raw_sql,
         metadata={
             "upstream_tables": [{"table": t, "key": k} for t, k in upstream_tables],
+            "table_aliases": table_aliases,
+            "relationships": relationships,
+            "facts": facts_list,
             "dimensions": dim_names,
         },
     )
     return view_node, child_nodes, edges, vqrs
+
+
+_CREATE_TABLE_HEADER_RE = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TRANSIENT\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_.\"'`]+)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def parse_snowflake_ddl_schema(
+    rel_path: str,
+    raw_sql: str,
+    project_name: str = "snowflake_db",
+) -> tuple[list[DataNode], list[DataEdge]]:
+    """Parse one or more Snowflake or MySQL CREATE TABLE statements (with PRIMARY KEY and FOREIGN KEY constraints) into DataNodes and DataEdges."""
+    nodes: list[DataNode] = []
+    edges: list[DataEdge] = []
+
+    for m_hdr in _CREATE_TABLE_HEADER_RE.finditer(raw_sql):
+        full_table_name = m_hdr.group(1).strip().strip('"`\'').replace("`", "")
+        short_table_name = full_table_name.split(".")[-1].strip('"`\'')
+        schema_prefix = full_table_name.rsplit(".", 1)[0] if "." in full_table_name else project_name
+
+        # Extract balanced parenthesized body of CREATE TABLE (...)
+        start = m_hdr.end()
+        depth = 1
+        in_quote = False
+        i = start
+        while i < len(raw_sql) and depth > 0:
+            ch = raw_sql[i]
+            if ch == "'" and (i == 0 or raw_sql[i - 1] != "\\"):
+                in_quote = not in_quote
+            elif not in_quote:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+            i += 1
+        body = raw_sql[start:i]
+        stmt_sql = raw_sql[m_hdr.start() : min(len(raw_sql), i + 2)].strip()
+
+        pk_cols: list[str] = []
+        fks: list[dict[str, Any]] = []
+        join_strs: list[str] = []
+        col_defs: list[tuple[str, str, bool]] = []
+
+        for item in _split_top_level_commas(body):
+            clean_item = " ".join(item.strip().split())
+            if not clean_item:
+                continue
+
+            m_pk = re.search(
+                r"^(?:CONSTRAINT\s+[A-Za-z0-9_`\"']+\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)",
+                clean_item,
+                re.IGNORECASE,
+            )
+            if m_pk:
+                for c in m_pk.group(1).split(","):
+                    c_clean = re.sub(r"\b(?:ASC|DESC)\b", "", c, flags=re.IGNORECASE).strip().strip('"`\'')
+                    if c_clean and c_clean not in pk_cols:
+                        pk_cols.append(c_clean)
+                continue
+
+            m_fk = re.search(
+                r"^(?:CONSTRAINT\s+[A-Za-z0-9_`\"']+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_.\"'`]+)\s*\(([^)]+)\)",
+                clean_item,
+                re.IGNORECASE,
+            )
+            if m_fk:
+                fk_c = [
+                    re.sub(r"\b(?:ASC|DESC)\b", "", c, flags=re.IGNORECASE).strip().strip('"`\'')
+                    for c in m_fk.group(1).split(",")
+                    if c.strip()
+                ]
+                parent_full = m_fk.group(2).strip().strip('"`\'').replace("`", "")
+                parent_short = parent_full.split(".")[-1].strip('"`\'')
+                parent_pk = [
+                    re.sub(r"\b(?:ASC|DESC)\b", "", c, flags=re.IGNORECASE).strip().strip('"`\'')
+                    for c in m_fk.group(3).split(",")
+                    if c.strip()
+                ]
+                is_self_ref = parent_short.lower() == short_table_name.lower()
+                fks.append(
+                    {
+                        "fk_columns": fk_c,
+                        "parent_table": parent_short,
+                        "parent_qualified": parent_full,
+                        "pk_columns": parent_pk,
+                        "is_self_reference": is_self_ref,
+                    }
+                )
+                on_pred = " AND ".join(
+                    f"{short_table_name}.{fc} = {parent_short}.{pc}"
+                    for fc, pc in zip(fk_c, parent_pk)
+                )
+                join_strs.append(f"FOREIGN KEY ({', '.join(fk_c)}) REFERENCES {parent_short}({', '.join(parent_pk)})")
+                if not is_self_ref:
+                    edges.append(
+                        DataEdge(
+                            source_id=f"model:{parent_short}",
+                            target_id=f"model:{short_table_name}",
+                            kind="DEPENDS_ON",
+                            join_type="FOREIGN_KEY",
+                            join_condition=on_pred,
+                            predicate=on_pred,
+                        )
+                    )
+                    edges.append(
+                        DataEdge(
+                            source_id=f"model:{parent_short}",
+                            target_id=f"model:{short_table_name}",
+                            kind="JOIN_ON",
+                            join_type="MANY_TO_ONE",
+                            join_condition=on_pred,
+                            predicate=on_pred,
+                        )
+                    )
+                continue
+
+            if re.match(r"^(?:UNIQUE|CHECK|CONSTRAINT|KEY|INDEX|FULLTEXT)\b", clean_item, re.IGNORECASE):
+                continue
+
+            m_col = re.match(
+                r"^([A-Za-z0-9_\"'`]+)\s+([A-Za-z0-9_]+(?:\s*\([^)]+\))?(?:\s+UNSIGNED)?)(.*)$",
+                clean_item,
+                re.IGNORECASE,
+            )
+            if m_col:
+                c_name = m_col.group(1).strip().strip('"`\'')
+                c_type = m_col.group(2).strip().lower()
+                rest = m_col.group(3)
+                not_null = bool(re.search(r"\bNOT\s+NULL\b", rest, re.IGNORECASE))
+                if re.search(r"\bPRIMARY\s+KEY\b", rest, re.IGNORECASE) and c_name not in pk_cols:
+                    pk_cols.append(c_name)
+                col_defs.append((c_name, c_type, not_null))
+
+        pk_str = ", ".join(pk_cols)
+        model_id = f"model:{short_table_name}"
+        nodes.append(
+            DataNode(
+                node_id=model_id,
+                kind="model",
+                name=short_table_name,
+                qualified_name=full_table_name if "." in full_table_name else f"{schema_prefix}.{short_table_name}",
+                domain=schema_prefix.lower(),
+                layer="marts",
+                file_path=rel_path,
+                grain=pk_str,
+                primary_key=pk_str,
+                sql_text=stmt_sql,
+                joins=tuple(join_strs),
+                metadata={
+                    "ddl_table": True,
+                    "schema": schema_prefix,
+                    "primary_key_columns": pk_cols,
+                    "foreign_keys": fks,
+                    "column_types": {cn: ct for cn, ct, _ in col_defs},
+                },
+            )
+        )
+        for c_name, c_type, not_null in col_defs:
+            col_id = f"col:{short_table_name}.{c_name}"
+            is_pii, pii_tag = is_pii_column_name(c_name)
+            nodes.append(
+                DataNode(
+                    node_id=col_id,
+                    kind="column",
+                    name=c_name,
+                    qualified_name=f"{short_table_name}.{c_name}",
+                    domain=schema_prefix.lower(),
+                    layer="marts",
+                    file_path=rel_path,
+                    grain=pk_str,
+                    formula=c_name,
+                    data_type=c_type,
+                    pii_tag=pii_tag if is_pii else "",
+                    unmasked_pii=bool(is_pii),
+                    metadata={
+                        "parent_model": model_id,
+                        "data_type": c_type,
+                        "not_null": not_null,
+                        "is_primary_key": c_name in pk_cols,
+                    },
+                )
+            )
+            edges.append(
+                DataEdge(
+                    source_id=model_id,
+                    target_id=col_id,
+                    kind="PROJECTS_COLUMN",
+                    expression=c_name,
+                )
+            )
+
+    return nodes, edges
 
 
 def parse_cortex_semantic_yaml(
@@ -1055,7 +1323,7 @@ def extract_workspace(
                 for part in Path(rel).parts
             ):
                 continue
-            if rel.endswith((".sql", ".yml", ".yaml", "manifest.json")):
+            if rel.endswith((".sql", ".ddl", ".yml", ".yaml", "manifest.json")):
                 file_blobs[rel] = p.read_bytes()
 
     files_meta: dict[str, tuple[str, str, int]] = {}
@@ -1226,11 +1494,11 @@ def extract_workspace(
                     )
                     edges.append(DataEdge(source_id=src_id, target_id=exp_id, kind="EXPOSES"))
 
-    # 3. Parse SQL files (Semantic Views + dbt SQL models)
+    # 3. Parse SQL & DDL files (Semantic Views + Snowflake CREATE TABLE DDLs + dbt SQL models)
     name_lookup: dict[str, str] = {}
 
     for rel, raw_bytes in sorted(file_blobs.items()):
-        if not rel.endswith(".sql"):
+        if not rel.endswith((".sql", ".ddl")):
             continue
         raw_sql = raw_bytes.decode("utf-8", errors="replace")
         if _SEMANTIC_VIEW_HEADER_RE.search(raw_sql):
@@ -1243,6 +1511,19 @@ def extract_workspace(
                 edges.extend(v_edges)
                 verified_queries.extend(vqrs)
             continue
+
+        if rel.endswith(".ddl") or (
+            _CREATE_TABLE_HEADER_RE.search(raw_sql)
+            and not re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+[A-Za-z0-9_.]+\s+AS\b", raw_sql, re.IGNORECASE)
+        ):
+            ddl_nodes, ddl_edges = parse_snowflake_ddl_schema(rel, raw_sql, project_name=project_name)
+            if ddl_nodes:
+                for dn in ddl_nodes:
+                    nodes[dn.node_id] = dn
+                    if dn.kind == "model":
+                        name_lookup[dn.name.lower()] = dn.node_id
+                edges.extend(ddl_edges)
+                continue
 
         stem = Path(rel).stem
         canonical_name = stem
