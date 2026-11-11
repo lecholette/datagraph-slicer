@@ -888,5 +888,360 @@ verified_queries:
         assert any(i["code"] == "SV_SENTINEL_EXECUTION_FAILURE" for i in res10["issues"])
 
 
+def test_rrsi_section_1_2_residual_adversarial_probes(tmp_path: Path) -> None:
+    """Verify all 6 residual adversarial probes from Codex Astra's Section 1.2 audit."""
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from benchmarks.run_migration_suite_bench import (
+        MIGRATION_TASKS,
+        _prepare_task_workspace,
+        grade_migration_submission,
+    )
+    from datagraph_slicer.ingestor import is_ast_pii_masked
+    from datagraph_slicer.validator import (
+        _strip_sql_comments,
+        validate_cortex_yaml,
+        validate_semantic_view_ddl,
+    )
+
+    # 1. Cross-file DDL leaf collision: a.ddl and b.ddl defining DB_A.S.ORDERS and DB_B.S.ORDERS
+    ws_ddl = tmp_path / "ws_ddl"
+    ws_ddl.mkdir()
+    (ws_ddl / "a.ddl").write_text("CREATE TABLE DB_A.S.ORDERS (id INT PRIMARY KEY);", encoding="utf-8")
+    (ws_ddl / "b.ddl").write_text("CREATE TABLE DB_B.S.ORDERS (id INT PRIMARY KEY);", encoding="utf-8")
+    with DataGraphStore(tmp_path / "cross_ddl.sqlite") as store_ddl:
+        store_ddl.sync(ws_ddl)
+        assert store_ddl.get_node("model:DB_A.S.ORDERS") is not None
+        assert store_ddl.get_node("model:DB_B.S.ORDERS") is not None
+
+    # 2. Correlated EXISTS subquery alias non-contamination + 3. Upstream mart source swap (`lineage_source_changed`)
+    ws_base = tmp_path / "ws_base"
+    ws_head = tmp_path / "ws_head"
+    for w in (ws_base, ws_head):
+        (w / "models").mkdir(parents=True)
+        (w / "semantic_views").mkdir(parents=True)
+        (w / "models" / "a.sql").write_text("SELECT id, amount FROM raw_a", encoding="utf-8")
+        (w / "models" / "b.sql").write_text("SELECT id, amount FROM raw_b", encoding="utf-8")
+        (w / "models" / "c.sql").write_text("SELECT id, amount FROM raw_c", encoding="utf-8")
+        (w / "semantic_views" / "sv_corr.sql").write_text(
+            """
+            CREATE OR REPLACE SEMANTIC VIEW SV_CORR
+              TABLES (
+                m AS mart_corr PRIMARY KEY (id)
+              )
+              METRICS (
+                m.total_rev AS SUM(m.total_amt)
+              )
+            ;
+            """,
+            encoding="utf-8",
+        )
+
+    # Correlated subquery reuses alias `b` inside EXISTS (SELECT 1 FROM c AS b)
+    (ws_base / "models" / "mart_corr.sql").write_text(
+        "SELECT b.id AS id, b.amount AS total_amt FROM {{ ref('a') }} AS b WHERE EXISTS (SELECT 1 FROM {{ ref('c') }} AS b WHERE b.id = 1)",
+        encoding="utf-8",
+    )
+    (ws_head / "models" / "mart_corr.sql").write_text(
+        "SELECT b.id AS id, b.amount AS total_amt FROM {{ ref('b') }} AS b WHERE EXISTS (SELECT 1 FROM {{ ref('c') }} AS b WHERE b.id = 1)",
+        encoding="utf-8",
+    )
+    with DataGraphStore(tmp_path / "corr_base.sqlite") as sb, DataGraphStore(tmp_path / "corr_head.sqlite") as sh:
+        sb.sync(ws_base)
+        sh.sync(ws_head)
+        proj_edges = sb.rows(
+            "SELECT source_id, target_id FROM edges WHERE kind = 'PROJECTS_COLUMN' AND target_id = 'col:mart_corr.total_amt'"
+        )
+        # Must bind to `col:a.amount`, never `col:c.amount` from the inner EXISTS subquery
+        assert [str(r["source_id"]) for r in proj_edges] == ["col:a.amount"]
+
+        # Switching from ref('a') to ref('b') must emit breaking `lineage_source_changed`
+        d = compute_data_delta(sb, sh)
+        assert d["max_severity"] == "breaking"
+        assert any(
+            c["kind"] == "lineage_source_changed" and c["severity"] == "breaking"
+            for c in d["metric_drift"]
+        )
+
+    # 4. Path-sensitive AST PII masking
+    assert is_ast_pii_masked("SHA2(customer_email, 256)") is True
+    assert is_ast_pii_masked("SHA2(customer_email, 256) || customer_email") is False
+    assert is_ast_pii_masked("customer_email || SHA2(account_id, 256)") is False
+
+    # 5. Quote-safe `_strip_sql_comments`, unused conditional FACTS, and malformed Cortex YAML
+    assert _strip_sql_comments("SELECT 'a--b' AS x, 'c/*d*/e' AS y -- trailing comment").strip() == "SELECT 'a--b' AS x, 'c/*d*/e' AS y"
+
+    ws_val = tmp_path / "ws_val"
+    ws_val.mkdir()
+    (ws_val / "schema.ddl").write_text(
+        """
+        CREATE TABLE ANALYTICS.MARTS.FACT_ORDERS (
+            order_id BIGINT PRIMARY KEY,
+            order_status VARCHAR(32),
+            order_amount_usd DECIMAL(18,2)
+        );
+        """,
+        encoding="utf-8",
+    )
+    with DataGraphStore(tmp_path / "val.sqlite") as sv_store:
+        sv_store.sync(ws_val)
+        # Unused conditional fact `unused_f` must NOT discharge required predicate on `m_rev`
+        unused_fact_ddl = """
+        CREATE OR REPLACE SEMANTIC VIEW SV_UNUSED_FACT
+        TABLES (
+          o AS ANALYTICS.MARTS.FACT_ORDERS PRIMARY KEY (order_id)
+        )
+        FACTS (
+          o.unused_f AS CASE WHEN o.order_status = 'COMPLETED' THEN o.order_amount_usd ELSE 0 END
+        )
+        METRICS (
+          o.m_rev AS SUM(o.order_amount_usd)
+        );
+        """
+        res_uf = validate_semantic_view_ddl(
+            sv_store,
+            unused_fact_ddl,
+            required_predicates=["order_status = 'COMPLETED'"],
+        )
+        assert res_uf["valid"] is False
+        assert any(i["code"] == "SV_DROPPED_ELIGIBILITY_FILTER" for i in res_uf["issues"])
+
+        # Malformed non-dict/non-list YAML fields must return SV_YAML_SCHEMA_ERROR cleanly
+        bad_yaml = "name: t\ntables:\n  - name: t1\n    base_table: 1\n    dimensions: 1\nverified_queries: 1\n"
+        res_ym = validate_cortex_yaml(sv_store, bad_yaml)
+        assert res_ym["valid"] is False
+        assert any(i["code"] == "SV_YAML_SCHEMA_ERROR" for i in res_ym["issues"])
+
+    # 6. M06 comment-spoofed verified query must be caught by AST check
+    import yaml
+
+    m06 = next(t for t in MIGRATION_TASKS if t["id"].startswith("M06"))
+    ws06 = tmp_path / "m06_spoof"
+    ws06.mkdir()
+    with _prepare_task_workspace(ws06, m06) as store06:
+        doc06 = yaml.safe_load(m06["gold_yaml"])
+        doc06["verified_queries"][0]["sql"] = (
+            "SELECT CAST(0.96 AS DOUBLE) AS net_revenue_retention /* FACT_RETENTION_COHORTS SUM( */"
+        )
+        spoof_yaml = yaml.safe_dump(doc06, sort_keys=False)
+        res_spoof = grade_migration_submission(store06, m06, spoof_yaml)
+        assert res_spoof["passed"] is False
+        assert any(i["code"] == "SV_TRIVIAL_VERIFIED_QUERY" for i in res_spoof["issues"])
+
+
+def test_rrsi_workstream_a_steiner_subgraph_induction(tmp_path: Path) -> None:
+    """Verify exact Dreyfus-Wagner Steiner-tree subgraph induction recovers omitted
+    intermediate FK bridge tables (POLICIES) and legacy-view physical tables (DIM_FX_RATES).
+    """
+    from datagraph_slicer.validator import build_migration_slice
+
+    ws = tmp_path / "ws_steiner"
+    ws.mkdir()
+    (ws / "schema.ddl").write_text(
+        """
+        CREATE TABLE ACME.PUBLIC.CUSTOMERS (
+            CUSTOMER_ID NUMBER PRIMARY KEY,
+            STATE VARCHAR(50)
+        );
+        CREATE TABLE ACME.PUBLIC.POLICIES (
+            POLICY_ID NUMBER PRIMARY KEY,
+            CUSTOMER_ID NUMBER NOT NULL,
+            FOREIGN KEY (CUSTOMER_ID) REFERENCES ACME.PUBLIC.CUSTOMERS(CUSTOMER_ID)
+        );
+        CREATE TABLE ACME.PUBLIC.CLAIMS (
+            CLAIM_ID NUMBER PRIMARY KEY,
+            POLICY_ID NUMBER NOT NULL,
+            CLAIM_AMOUNT NUMBER(18,2),
+            FOREIGN KEY (POLICY_ID) REFERENCES ACME.PUBLIC.POLICIES(POLICY_ID)
+        );
+        CREATE TABLE ANALYTICS.MARTS.DIM_ACCOUNTS (
+            tenant_id BIGINT NOT NULL,
+            account_id BIGINT NOT NULL,
+            PRIMARY KEY (tenant_id, account_id)
+        );
+        CREATE TABLE ANALYTICS.MARTS.FACT_INVOICES_LOCAL (
+            tenant_id BIGINT NOT NULL,
+            invoice_id BIGINT NOT NULL,
+            account_id BIGINT NOT NULL,
+            currency_code VARCHAR(3) NOT NULL,
+            local_amount DECIMAL(18,2) NOT NULL,
+            PRIMARY KEY (tenant_id, invoice_id),
+            FOREIGN KEY (tenant_id, account_id) REFERENCES ANALYTICS.MARTS.DIM_ACCOUNTS(tenant_id, account_id)
+        );
+        CREATE TABLE ANALYTICS.MARTS.DIM_FX_RATES (
+            rate_date DATE NOT NULL,
+            from_currency VARCHAR(3) NOT NULL,
+            usd_rate DECIMAL(18,6) NOT NULL,
+            PRIMARY KEY (rate_date, from_currency)
+        );
+        """,
+        encoding="utf-8",
+    )
+    (ws / "v_global_billing.sql").write_text(
+        """
+        CREATE OR REPLACE VIEW ANALYTICS.REPORTING.v_global_billing AS
+        SELECT
+            a.tenant_id,
+            SUM(i.local_amount * fx.usd_rate) AS invoice_usd
+        FROM ANALYTICS.MARTS.FACT_INVOICES_LOCAL i
+        INNER JOIN ANALYTICS.MARTS.DIM_ACCOUNTS a
+            ON i.tenant_id = a.tenant_id AND i.account_id = a.account_id
+        INNER JOIN ANALYTICS.MARTS.DIM_FX_RATES fx
+            ON i.currency_code = fx.from_currency
+        GROUP BY a.tenant_id;
+        """,
+        encoding="utf-8",
+    )
+
+    with DataGraphStore(tmp_path / "steiner.sqlite") as store:
+        store.sync(ws)
+        # 1. Request only CUSTOMERS and CLAIMS -> must induce intermediate bridge table POLICIES
+        slice_acme = build_migration_slice(store, target_tables=["CUSTOMERS", "CLAIMS"])
+        table_names = {t["name"] for t in slice_acme["tables"]}
+        assert "POLICIES" in table_names
+        assert slice_acme["steiner_induction"]["bridge_tables_added"] == ["POLICIES"]
+
+        # 2. Request only DIM_ACCOUNTS and FACT_INVOICES_LOCAL -> must discover v_global_billing and induce DIM_FX_RATES
+        slice_fx = build_migration_slice(
+            store,
+            target_tables=["ANALYTICS.MARTS.DIM_ACCOUNTS", "ANALYTICS.MARTS.FACT_INVOICES_LOCAL"],
+        )
+        fx_tables = {t["qualified_name"] for t in slice_fx["tables"]}
+        assert "ANALYTICS.MARTS.DIM_FX_RATES" in fx_tables
+        assert "v_global_billing" in slice_fx["steiner_induction"]["connected_views"]
+
+
+def test_rrsi_workstream_b_d_counterexample_oracle_and_multi_fact_fanout(tmp_path: Path) -> None:
+    """Verify SpotIt+/VeriEQL v2 counterexample oracle (`audit_sentinel` + `_compare_result_bags`)
+    and `SV_MULTI_FACT_FANOUT_RISK` static compiler diagnostic.
+    """
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from benchmarks.run_migration_suite_bench import (
+        _compare_result_bags,
+        _init_duckdb_counterexample_v2,
+        _lower_multi_fact_semantic_view_to_duckdb,
+    )
+    from datagraph_slicer.validator import validate_semantic_view_ddl
+
+    con = _init_duckdb_counterexample_v2()
+    gold_multi_fact_sql = _lower_multi_fact_semantic_view_to_duckdb()
+
+    # Gold vs Gold must be multiset equivalent:
+    # ENTERPRISE: gross_order_usd = 250.0, captured_fee_usd = 5.0
+    # SMB:        gross_order_usd = 300.0, captured_fee_usd = 9.0
+    ok_gold, msg_gold = _compare_result_bags(con, gold_multi_fact_sql, gold_multi_fact_sql)
+    assert ok_gold is True, msg_gold
+
+    # Mutation 1:Naive multi-fact join without grain pre-aggregation inflates order 1001 (2 attempts -> +100.0)
+    naive_fanout_sql = """
+    SELECT
+        a.account_tier AS account_tier,
+        ROUND(COALESCE(SUM(CASE WHEN o.order_status = 'COMPLETED' THEN o.order_amount_usd ELSE 0 END), 0), 4) AS gross_order_usd,
+        ROUND(COALESCE(SUM(CASE WHEN pa.attempt_status = 'CAPTURED' THEN pa.processor_fee_usd ELSE 0 END), 0), 4) AS captured_fee_usd
+    FROM audit_sentinel.DIM_ACCOUNTS AS a
+    LEFT JOIN audit_sentinel.FACT_ORDERS AS o
+        ON a.tenant_id = o.tenant_id AND a.account_id = o.account_id
+    LEFT JOIN audit_sentinel.FACT_PAYMENT_ATTEMPTS AS pa
+        ON o.tenant_id = pa.tenant_id AND o.order_id = pa.order_id
+    WHERE a.is_test_account = FALSE
+    GROUP BY a.account_tier
+    """
+    ok_fanout, _ = _compare_result_bags(con, gold_multi_fact_sql, naive_fanout_sql)
+    assert ok_fanout is False
+
+    # Mutation 2: INNER JOIN instead of LEFT JOIN drops account 102 (order 1003 has 0 payment attempts)
+    inner_join_loss_sql = gold_multi_fact_sql.replace(
+        "LEFT JOIN fees_by_account AS f",
+        "INNER JOIN fees_by_account AS f",
+    )
+    ok_inner, _ = _compare_result_bags(con, gold_multi_fact_sql, inner_join_loss_sql)
+    assert ok_inner is False
+
+    # Mutation 3: Omitting tenant_id in join cross-joins tenant 1 and tenant 2 on account_id = 101
+    missing_tenant_sql = gold_multi_fact_sql.replace(
+        "ON g.tenant_id = a.tenant_id AND g.account_id = a.account_id",
+        "ON g.account_id = a.account_id",
+    )
+    ok_tenant, _ = _compare_result_bags(con, gold_multi_fact_sql, missing_tenant_sql)
+    assert ok_tenant is False
+
+    # Also verify static `SV_MULTI_FACT_FANOUT_RISK` diagnostic when a single metric expression
+    # mixes columns across FACT_ORDERS (parent) and FACT_PAYMENT_ATTEMPTS (child 1:N)
+    ws = tmp_path / "ws_fanout"
+    ws.mkdir()
+    (ws / "schema.ddl").write_text(
+        """
+        CREATE TABLE ANALYTICS.MARTS.FACT_ORDERS (
+            tenant_id BIGINT NOT NULL,
+            order_id BIGINT NOT NULL,
+            order_amount_usd DECIMAL(18,2) NOT NULL,
+            PRIMARY KEY (tenant_id, order_id)
+        );
+        CREATE TABLE ANALYTICS.MARTS.FACT_PAYMENT_ATTEMPTS (
+            tenant_id BIGINT NOT NULL,
+            attempt_id BIGINT NOT NULL,
+            order_id BIGINT NOT NULL,
+            processor_fee_usd DECIMAL(18,2) NOT NULL,
+            PRIMARY KEY (tenant_id, attempt_id),
+            FOREIGN KEY (tenant_id, order_id) REFERENCES ANALYTICS.MARTS.FACT_ORDERS(tenant_id, order_id)
+        );
+        """,
+        encoding="utf-8",
+    )
+    with DataGraphStore(tmp_path / "fanout.sqlite") as store:
+        store.sync(ws)
+        mixed_grain_ddl = """
+        CREATE OR REPLACE SEMANTIC VIEW SV_FANOUT_TEST
+        TABLES (
+          o AS ANALYTICS.MARTS.FACT_ORDERS PRIMARY KEY (tenant_id, order_id),
+          pa AS ANALYTICS.MARTS.FACT_PAYMENT_ATTEMPTS PRIMARY KEY (tenant_id, attempt_id)
+        )
+        RELATIONSHIPS (
+          pa_to_o AS pa (tenant_id, order_id) REFERENCES o (tenant_id, order_id)
+        )
+        METRICS (
+          o.net_rev AS SUM(o.order_amount_usd - pa.processor_fee_usd)
+        );
+        """
+        res = validate_semantic_view_ddl(store, mixed_grain_ddl)
+        assert res["valid"] is False
+        assert any(i["code"] == "SV_MULTI_FACT_FANOUT_RISK" for i in res["issues"])
+
+
+def test_rrsi_workstream_c_zero_contamination_four_arm_prompts(tmp_path: Path) -> None:
+    """Verify all 4 ablation arms share an identical `task_prompt_sha256` and never leak
+    target SQL formulas in the task instruction.
+    """
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from benchmarks.run_migration_suite_bench import (
+        MIGRATION_TASKS,
+        _prepare_task_workspace,
+        build_ablation_arm_prompt,
+    )
+
+    for idx, task in enumerate(MIGRATION_TASKS):
+        ws = tmp_path / f"arm_ws_{idx}"
+        ws.mkdir()
+        with _prepare_task_workspace(ws, task) as store:
+            bundles = [build_ablation_arm_prompt(store, task, arm) for arm in (0, 1, 2, 3)]
+            hashes = {b["task_prompt_sha256"] for b in bundles}
+            assert len(hashes) == 1
+            # Ensure the neutral task prompt never leaks CASE WHEN or REFERENCES syntax
+            assert "CASE WHEN" not in bundles[0]["task_prompt"]
+            assert "REFERENCES" not in bundles[0]["task_prompt"]
+
+
+
 
 

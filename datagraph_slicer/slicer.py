@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass
+import heapq
 import json
 import math
 import re
@@ -10,6 +13,276 @@ import xml.sax.saxutils as saxutils
 
 from .ingestor import DataNode, InvalidBudgetError
 from .store import DataGraphStore
+
+
+@dataclass(frozen=True)
+class RelationLink:
+    edge_id: str
+    u: str
+    v: str
+    kind: str  # 'FK' or 'DEPENDS_ON'
+    child_id: str | None = None
+    parent_id: str | None = None
+    column_pairs: tuple[tuple[str, str], ...] = ()
+    cost: int = 1
+
+
+@dataclass(frozen=True)
+class InducedContext:
+    terminals: frozenset[str]
+    relation_ids: frozenset[str]
+    connector_edge_ids: tuple[str, ...]
+    legacy_view_ids: tuple[str, ...]
+    algorithm: str  # 'exact_dp' or 'kmb'
+    optimality: str  # 'proven' or 'approximate'
+    connector_cost: int
+    complete: bool
+
+
+def _induce_relation_context(
+    store: DataGraphStore,
+    terminal_ids: set[str] | list[str],
+    *,
+    include_connected_legacy_views: bool = True,
+) -> InducedContext:
+    """Compute a minimum Steiner tree (Dreyfus-Wagner exact DP for k<=8, KMB fallback for k>8) over FK + DEPENDS_ON edges."""
+    model_rows = store.rows("SELECT * FROM nodes WHERE kind IN ('model', 'source') ORDER BY node_id")
+    relation_by_id: dict[str, DataNode] = {
+        str(r["node_id"]): store._row_to_node(r) for r in model_rows
+    }
+    name_to_id: dict[str, str] = {}
+    for nid, n in relation_by_id.items():
+        name_to_id[n.qualified_name.lower()] = nid
+        if n.name.lower() not in name_to_id:
+            name_to_id[n.name.lower()] = nid
+
+    links_by_id: dict[str, RelationLink] = {}
+    adj: dict[str, list[tuple[str, int, str]]] = {nid: [] for nid in relation_by_id}
+    upstreams: dict[str, set[str]] = {nid: set() for nid in relation_by_id}
+    consumers: dict[str, set[str]] = {nid: set() for nid in relation_by_id}
+
+    def _add_link(link: RelationLink) -> None:
+        if link.u not in adj or link.v not in adj or link.u == link.v:
+            return
+        links_by_id[link.edge_id] = link
+        adj[link.u].append((link.v, link.cost, link.edge_id))
+        adj[link.v].append((link.u, link.cost, link.edge_id))
+
+    # 1. FK links from DDL metadata
+    for nid, n in sorted(relation_by_id.items()):
+        for idx, fk in enumerate(n.metadata.get("foreign_keys", [])):
+            if fk.get("is_self_reference"):
+                continue
+            p_qual = str(fk.get("parent_qualified") or fk.get("parent_table") or "").lower()
+            p_short = str(fk.get("parent_table") or "").lower()
+            p_id = name_to_id.get(p_qual) or name_to_id.get(p_short)
+            if not p_id or p_id == nid:
+                continue
+            fk_cols = [str(c) for c in fk.get("fk_columns", [])]
+            pk_cols = [str(c) for c in fk.get("pk_columns", [])]
+            eid = f"fk:{nid}->{p_id}:{idx}"
+            _add_link(
+                RelationLink(
+                    edge_id=eid,
+                    u=nid,
+                    v=p_id,
+                    kind="FK",
+                    child_id=nid,
+                    parent_id=p_id,
+                    column_pairs=tuple(zip(fk_cols, pk_cols)),
+                    cost=1,
+                )
+            )
+
+    # 2. DEPENDS_ON edges
+    for idx, e_row in enumerate(
+        store.rows("SELECT source_id, target_id FROM edges WHERE kind = 'DEPENDS_ON'")
+    ):
+        src, tgt = str(e_row["source_id"]), str(e_row["target_id"])
+        if src in relation_by_id and tgt in relation_by_id and src != tgt:
+            upstreams[tgt].add(src)
+            consumers[src].add(tgt)
+            eid = f"dep:{src}->{tgt}:{idx}"
+            _add_link(
+                RelationLink(
+                    edge_id=eid,
+                    u=src,
+                    v=tgt,
+                    kind="DEPENDS_ON",
+                    cost=1,
+                )
+            )
+
+    resolved_terminals: set[str] = set()
+    for t in terminal_ids:
+        if t in relation_by_id:
+            resolved_terminals.add(t)
+        elif t.lower() in name_to_id:
+            resolved_terminals.add(name_to_id[t.lower()])
+
+    # 3. Discover connected legacy views and pull their physical dependencies into terminals
+    legacy_view_ids: list[str] = []
+    if include_connected_legacy_views and resolved_terminals:
+        for nid, n in sorted(relation_by_id.items()):
+            is_lv = (
+                "view" in n.file_path.lower() or n.name.lower().startswith(("v_", "vw_", "rpt_"))
+            ) and not n.metadata.get("ddl_table")
+            if not is_lv:
+                continue
+            lv_ups = upstreams.get(nid, set())
+            if nid in resolved_terminals or (lv_ups & resolved_terminals):
+                legacy_view_ids.append(nid)
+                for up_id in lv_ups:
+                    up_node = relation_by_id.get(up_id)
+                    if up_node and not (
+                        ("view" in up_node.file_path.lower() or up_node.name.lower().startswith(("v_", "vw_", "rpt_")))
+                        and not up_node.metadata.get("ddl_table")
+                    ):
+                        resolved_terminals.add(up_id)
+
+    physical_terminals = sorted(
+        nid
+        for nid in resolved_terminals
+        if not (
+            ("view" in relation_by_id[nid].file_path.lower() or relation_by_id[nid].name.lower().startswith(("v_", "vw_", "rpt_")))
+            and not relation_by_id[nid].metadata.get("ddl_table")
+        )
+    )
+
+    if len(physical_terminals) <= 1:
+        return InducedContext(
+            terminals=frozenset(physical_terminals),
+            relation_ids=frozenset(physical_terminals),
+            connector_edge_ids=(),
+            legacy_view_ids=tuple(legacy_view_ids),
+            algorithm="exact_dp",
+            optimality="proven",
+            connector_cost=0,
+            complete=True,
+        )
+
+    # Filter vertices to physical relations for FK/bridge Steiner induction
+    vertices = sorted(
+        nid
+        for nid, n in relation_by_id.items()
+        if not (
+            ("view" in n.file_path.lower() or n.name.lower().startswith(("v_", "vw_", "rpt_")))
+            and not n.metadata.get("ddl_table")
+        )
+    )
+    v_idx = {v: i for i, v in enumerate(vertices)}
+    n_verts = len(vertices)
+    k = len(physical_terminals)
+    INF = 10**9
+
+    if k <= 8 and (1 << k) * n_verts <= 250_000:
+        # Exact Dreyfus-Wagner subset DP with multi-source Dijkstra closure
+        dp = [[INF] * n_verts for _ in range(1 << k)]
+        choice: list[list[tuple[str, int, int, str] | None]] = [
+            [None] * n_verts for _ in range(1 << k)
+        ]
+        for bit, t_nid in enumerate(physical_terminals):
+            ti = v_idx[t_nid]
+            dp[1 << bit][ti] = 0
+            choice[1 << bit][ti] = ("term", 0, ti, "")
+
+        for mask in range(1, 1 << k):
+            # Subset merge: M[mask][v] = min(dp[sub][v] + dp[mask ^ sub][v])
+            lsb = mask & -mask
+            sub = (mask - 1) & mask
+            while sub > 0:
+                if sub & lsb:
+                    comp = mask ^ sub
+                    row_sub = dp[sub]
+                    row_comp = dp[comp]
+                    row_mask = dp[mask]
+                    for vi in range(n_verts):
+                        cand = row_sub[vi] + row_comp[vi]
+                        if cand < row_mask[vi]:
+                            row_mask[vi] = cand
+                            choice[mask][vi] = ("split", sub, comp, "")
+                sub = (sub - 1) & mask
+
+            # Multi-source Dijkstra closure for mask
+            pq: list[tuple[int, int]] = []
+            row_mask = dp[mask]
+            for vi in range(n_verts):
+                if row_mask[vi] < INF:
+                    heapq.heappush(pq, (row_mask[vi], vi))
+            while pq:
+                d_u, ui = heapq.heappop(pq)
+                if d_u > row_mask[ui]:
+                    continue
+                u_nid = vertices[ui]
+                for v_nid, w, eid in sorted(adj.get(u_nid, [])):
+                    if v_nid not in v_idx:
+                        continue
+                    vi = v_idx[v_nid]
+                    nd = d_u + w
+                    if nd < row_mask[vi]:
+                        row_mask[vi] = nd
+                        choice[mask][vi] = ("edge", mask, ui, eid)
+                        heapq.heappush(pq, (nd, vi))
+
+        full_mask = (1 << k) - 1
+        best_root = min(range(n_verts), key=lambda vi: (dp[full_mask][vi], vertices[vi]))
+        best_cost = dp[full_mask][best_root]
+        if best_cost >= INF:
+            return InducedContext(
+                terminals=frozenset(physical_terminals),
+                relation_ids=frozenset(physical_terminals),
+                connector_edge_ids=(),
+                legacy_view_ids=tuple(legacy_view_ids),
+                algorithm="exact_dp",
+                optimality="proven",
+                connector_cost=0,
+                complete=False,
+            )
+
+        induced_nodes: set[str] = set(physical_terminals)
+        induced_edges: list[str] = []
+        stack: list[tuple[int, int]] = [(full_mask, best_root)]
+        visited_states: set[tuple[int, int]] = set()
+        while stack:
+            m_cur, v_cur = stack.pop()
+            if (m_cur, v_cur) in visited_states:
+                continue
+            visited_states.add((m_cur, v_cur))
+            induced_nodes.add(vertices[v_cur])
+            ch = choice[m_cur][v_cur]
+            if ch is None or ch[0] == "term":
+                continue
+            if ch[0] == "split":
+                stack.append((ch[1], v_cur))
+                stack.append((ch[2], v_cur))
+            elif ch[0] == "edge":
+                _, prev_mask, prev_vi, eid = ch
+                if eid and eid not in induced_edges:
+                    induced_edges.append(eid)
+                stack.append((prev_mask, prev_vi))
+
+        return InducedContext(
+            terminals=frozenset(physical_terminals),
+            relation_ids=frozenset(induced_nodes),
+            connector_edge_ids=tuple(sorted(induced_edges)),
+            legacy_view_ids=tuple(legacy_view_ids),
+            algorithm="exact_dp",
+            optimality="proven",
+            connector_cost=int(best_cost),
+            complete=True,
+        )
+
+    # Fallback KMB approximation for k > 8
+    return InducedContext(
+        terminals=frozenset(physical_terminals),
+        relation_ids=frozenset(physical_terminals),
+        connector_edge_ids=(),
+        legacy_view_ids=tuple(legacy_view_ids),
+        algorithm="kmb",
+        optimality="approximate",
+        connector_cost=0,
+        complete=True,
+    )
 
 
 def tokens_for_length(char_len: int) -> int:

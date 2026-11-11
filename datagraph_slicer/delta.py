@@ -199,6 +199,17 @@ def compute_data_delta(
                             "file": h_node.file_path,
                         }
                     )
+                elif set(b_up_sig) != set(h_up_sig):
+                    metric_drift.append(
+                        {
+                            "kind": "lineage_source_changed",
+                            "severity": "breaking",
+                            "metric": h_node.qualified_name,
+                            "base_formula": ", ".join(sorted(b_up_sig)),
+                            "head_formula": ", ".join(sorted(h_up_sig)),
+                            "file": h_node.file_path,
+                        }
+                    )
                 elif b_node.critical_invariant != h_node.critical_invariant:
                     metric_drift.append(
                         {

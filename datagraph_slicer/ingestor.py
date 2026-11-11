@@ -158,8 +158,18 @@ _MASK_FUNC_NAME_RE = re.compile(
 )
 
 
+def _is_masking_func_node(node: exp.Expression) -> bool:
+    if isinstance(node, exp.Anonymous):
+        fn_name = str(node.name or "")
+        return bool(_MASK_FUNC_NAME_RE.match(fn_name))
+    if isinstance(node, exp.Func):
+        fn_name = str(node.sql_name() or getattr(node, "name", "") or type(node).__name__)
+        return bool(_MASK_FUNC_NAME_RE.match(fn_name))
+    return False
+
+
 def is_ast_pii_masked(expr_sql: str, masking_policy: str = "") -> bool:
-    """Verify whether a SQL expression masks PII via an explicit masking policy or an AST hash/mask function call."""
+    """Verify path-sensitively whether every PII column occurrence in expr_sql is enclosed inside an AST hash/mask function call."""
     if masking_policy and masking_policy.strip():
         return True
     try:
@@ -168,16 +178,25 @@ def is_ast_pii_masked(expr_sql: str, masking_policy: str = "") -> bool:
         return False
     if ast is None:
         return False
-    for node in ast.walk():
-        if isinstance(node, exp.Anonymous):
-            fn_name = str(node.name or "")
-            if _MASK_FUNC_NAME_RE.match(fn_name) and list(node.find_all(exp.Column)):
-                return True
-        elif isinstance(node, exp.Func):
-            fn_name = str(node.sql_name() or getattr(node, "name", "") or type(node).__name__)
-            if _MASK_FUNC_NAME_RE.match(fn_name) and list(node.find_all(exp.Column)):
-                return True
-    return False
+
+    all_cols = [c for c in ast.find_all(exp.Column) if c.name]
+    if not all_cols:
+        return False
+
+    pii_cols = [c for c in all_cols if is_pii_column_name(c.name)[0]]
+    target_cols = pii_cols if pii_cols else all_cols
+
+    for col_node in target_cols:
+        enclosed_by_sanitizer = False
+        curr: exp.Expression | None = col_node.parent
+        while curr is not None:
+            if _is_masking_func_node(curr):
+                enclosed_by_sanitizer = True
+                break
+            curr = curr.parent
+        if not enclosed_by_sanitizer:
+            return False
+    return True
 
 
 def classify_formula_additivity(formula: str) -> tuple[str, list[str]]:
@@ -331,7 +350,19 @@ def _extract_select_ast_details(
 ) -> tuple[list[tuple[str, str, list[str], bool]], list[str], list[tuple[str, str, str]], str, bool]:
     """Extract (projections, where_filters, joins, group_by_grain, has_star) from a SELECT AST."""
     alias_to_table: dict[str, str] = {}
-    for tbl_node in select_expr.find_all(exp.Table):
+    direct_tables: list[exp.Table] = []
+    from_clause = select_expr.args.get("from") or select_expr.args.get("from_")
+    if from_clause is not None and isinstance(from_clause.this, exp.Table):
+        direct_tables.append(from_clause.this)
+    for j_node in select_expr.args.get("joins") or []:
+        if isinstance(j_node.this, exp.Table):
+            direct_tables.append(j_node.this)
+    if not direct_tables:
+        for tbl_node in select_expr.find_all(exp.Table):
+            if tbl_node.find_ancestor(exp.Select) is select_expr:
+                direct_tables.append(tbl_node)
+
+    for tbl_node in direct_tables:
         t_name = str(tbl_node.name or "").strip()
         t_alias = str(tbl_node.alias or "").strip()
         if t_name:
@@ -1055,23 +1086,26 @@ def parse_snowflake_ddl_schema(
     rel_path: str,
     raw_sql: str,
     project_name: str = "snowflake_db",
+    *,
+    leaf_counts: dict[str, int] | None = None,
 ) -> tuple[list[DataNode], list[DataEdge]]:
     """Parse one or more Snowflake or MySQL CREATE TABLE statements (with PRIMARY KEY and FOREIGN KEY constraints) into DataNodes and DataEdges."""
     nodes: list[DataNode] = []
     edges: list[DataEdge] = []
 
     all_headers = list(_CREATE_TABLE_HEADER_RE.finditer(raw_sql))
-    leaf_counts: dict[str, int] = {}
-    for m_h in all_headers:
-        fn = m_h.group(1).strip().strip('"`\'').replace("`", "")
-        sn = fn.split(".")[-1].strip('"`\'').lower()
-        leaf_counts[sn] = leaf_counts.get(sn, 0) + 1
+    effective_leaf_counts: dict[str, int] = dict(leaf_counts or {})
+    if not effective_leaf_counts:
+        for m_h in all_headers:
+            fn = m_h.group(1).strip().strip('"`\'').replace("`", "")
+            sn = fn.split(".")[-1].strip('"`\'').lower()
+            effective_leaf_counts[sn] = effective_leaf_counts.get(sn, 0) + 1
 
     for m_hdr in all_headers:
         full_table_name = m_hdr.group(1).strip().strip('"`\'').replace("`", "")
         short_table_name = full_table_name.split(".")[-1].strip('"`\'')
         schema_prefix = full_table_name.rsplit(".", 1)[0] if "." in full_table_name else project_name
-        has_leaf_collision = leaf_counts.get(short_table_name.lower(), 0) > 1
+        has_leaf_collision = effective_leaf_counts.get(short_table_name.lower(), 0) > 1
         id_table_key = (
             (full_table_name if "." in full_table_name else f"{schema_prefix}.{short_table_name}")
             if has_leaf_collision
@@ -1591,6 +1625,21 @@ def extract_workspace(
 
     # 3. Parse SQL & DDL files (Semantic Views + Snowflake CREATE TABLE DDLs + dbt SQL models)
     name_lookup: dict[str, str] = {}
+    global_ddl_leaf_counts: dict[str, int] = {}
+    for rel, raw_bytes in sorted(file_blobs.items()):
+        if not rel.endswith((".sql", ".ddl")):
+            continue
+        raw_sql_scan = raw_bytes.decode("utf-8", errors="replace")
+        if _SEMANTIC_VIEW_HEADER_RE.search(raw_sql_scan):
+            continue
+        if rel.endswith(".ddl") or (
+            _CREATE_TABLE_HEADER_RE.search(raw_sql_scan)
+            and not re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+[A-Za-z0-9_.]+\s+AS\b", raw_sql_scan, re.IGNORECASE)
+        ):
+            for m_h in _CREATE_TABLE_HEADER_RE.finditer(raw_sql_scan):
+                fn = m_h.group(1).strip().strip('"`\'').replace("`", "")
+                sn = fn.split(".")[-1].strip('"`\'').lower()
+                global_ddl_leaf_counts[sn] = global_ddl_leaf_counts.get(sn, 0) + 1
 
     for rel, raw_bytes in sorted(file_blobs.items()):
         if not rel.endswith((".sql", ".ddl")):
@@ -1611,12 +1660,19 @@ def extract_workspace(
             _CREATE_TABLE_HEADER_RE.search(raw_sql)
             and not re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+[A-Za-z0-9_.]+\s+AS\b", raw_sql, re.IGNORECASE)
         ):
-            ddl_nodes, ddl_edges = parse_snowflake_ddl_schema(rel, raw_sql, project_name=project_name)
+            ddl_nodes, ddl_edges = parse_snowflake_ddl_schema(
+                rel,
+                raw_sql,
+                project_name=project_name,
+                leaf_counts=global_ddl_leaf_counts,
+            )
             if ddl_nodes:
                 for dn in ddl_nodes:
                     nodes[dn.node_id] = dn
                     if dn.kind == "model":
-                        name_lookup[dn.name.lower()] = dn.node_id
+                        name_lookup[dn.qualified_name.lower()] = dn.node_id
+                        if global_ddl_leaf_counts.get(dn.name.lower(), 0) <= 1:
+                            name_lookup[dn.name.lower()] = dn.node_id
                 edges.extend(ddl_edges)
                 continue
 
@@ -1683,9 +1739,60 @@ def extract_workspace(
                 )
             )
 
+        if not refs and not sources:
+            local_ctes = {
+                sn.name.lower() for sn in sub_nodes if sn.kind == "cte"
+            } | {canonical_name.lower()}
+            try:
+                view_ast = sqlglot.parse_one(m_node.sql_text, read="snowflake")
+                seen_phys: set[str] = set()
+                for tbl_n in view_ast.find_all(exp.Table):
+                    t_leaf = str(tbl_n.name or "").strip()
+                    if not t_leaf or t_leaf.lower() in local_ctes:
+                        continue
+                    t_db = str(tbl_n.db or "").strip()
+                    t_cat = str(tbl_n.catalog or "").strip()
+                    qual_tbl = ".".join(p for p in (t_cat, t_db, t_leaf) if p)
+                    cand_key = (qual_tbl or t_leaf).lower()
+                    if cand_key not in seen_phys:
+                        seen_phys.add(cand_key)
+                        edges.append(
+                            DataEdge(
+                                source_id=f"physical_ref:{qual_tbl or t_leaf}",
+                                target_id=model_id,
+                                kind="DEPENDS_ON",
+                            )
+                        )
+            except Exception:
+                pass
+
     # 4. Global Bind: Resolve symbolic references & propagate column/PII lineage
     resolved_edges: list[DataEdge] = []
     seen_edges: set[tuple[str, str, str, str, str]] = set()
+
+    # Convert physical_ref:<table_name> edges into model:<id> edges only when the target table exists in name_lookup
+    filtered_edges: list[DataEdge] = []
+    for e in edges:
+        if e.source_id.startswith("physical_ref:"):
+            raw_ref = e.source_id.split(":", 1)[1]
+            resolved_phys = name_lookup.get(raw_ref.lower()) or name_lookup.get(raw_ref.split(".")[-1].lower())
+            if not resolved_phys or resolved_phys == e.target_id:
+                continue
+            filtered_edges.append(
+                DataEdge(
+                    source_id=resolved_phys,
+                    target_id=e.target_id,
+                    kind=e.kind,
+                    expression=e.expression,
+                    join_type=e.join_type,
+                    join_condition=e.join_condition,
+                    predicate=e.predicate,
+                    line=e.line,
+                )
+            )
+        else:
+            filtered_edges.append(e)
+    edges = filtered_edges
 
     model_upstreams: dict[str, list[str]] = {}
     for e in edges:

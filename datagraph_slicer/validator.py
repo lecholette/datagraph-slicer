@@ -19,6 +19,7 @@ from .ingestor import (
     is_pii_column_name,
     parse_semantic_view_sql,
 )
+from .slicer import _induce_relation_context
 from .store import DataGraphStore
 
 _EMAIL_LITERAL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -34,9 +35,53 @@ def _xml_attr(val: str) -> str:
 
 
 def _strip_sql_comments(sql_text: str) -> str:
-    """Remove block /* ... */ and line -- ... comments outside single-quoted literals."""
-    no_block = re.sub(r"/\*[\s\S]*?\*/", " ", sql_text)
-    return re.sub(r"--[^\n]*", " ", no_block)
+    """Remove block /* ... */ and line -- ... comments strictly outside single- or double-quoted literals."""
+    out: list[str] = []
+    i = 0
+    n = len(sql_text)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = sql_text[i]
+        nxt = sql_text[i + 1] if i + 1 < n else ""
+        if in_single:
+            out.append(ch)
+            if ch == "'" and nxt == "'":
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'" and (i == 0 or sql_text[i - 1] != "\\"):
+                in_single = False
+            i += 1
+        elif in_double:
+            out.append(ch)
+            if ch == '"' and (i == 0 or sql_text[i - 1] != "\\"):
+                in_double = False
+            i += 1
+        else:
+            if ch == "'":
+                in_single = True
+                out.append(ch)
+                i += 1
+            elif ch == '"':
+                in_double = True
+                out.append(ch)
+                i += 1
+            elif ch == "-" and nxt == "-":
+                out.append(" ")
+                i += 2
+                while i < n and sql_text[i] != "\n":
+                    i += 1
+            elif ch == "/" and nxt == "*":
+                out.append(" ")
+                i += 2
+                while i < n and not (sql_text[i] == "*" and i + 1 < n and sql_text[i + 1] == "/"):
+                    i += 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
 
 
 def _normalize_predicate_ast(pred_text: str) -> str:
@@ -391,6 +436,84 @@ def validate_semantic_view_ddl(
         elif cn.kind == "measure":
             _check_expr_columns("METRICS", cn.name, cn.formula)
 
+    # Inline FACTS into each METRICS expression to verify (a) multi-fact fan-out safety and (b) metric-reachable eligibility predicates
+    def _can_reach_parent(src_a: str, dst_a: str, seen_a: set[str] | None = None) -> bool:
+        visited_a = seen_a or set()
+        if src_a == dst_a:
+            return True
+        visited_a.add(src_a)
+        for nxt_a in rel_graph.get(src_a, set()):
+            if nxt_a not in visited_a and _can_reach_parent(nxt_a, dst_a, visited_a):
+                return True
+        return False
+
+    resolved_metric_exprs: list[str] = []
+    for cn in child_nodes:
+        if cn.kind != "measure":
+            continue
+        inlined_sql = cn.formula
+        for f_item in facts_list:
+            f_alias = f_item["alias"]
+            f_name = f_item["name"]
+            f_expr = f"({f_item['expr']})"
+            if f_alias:
+                inlined_sql = re.sub(
+                    rf"\b{re.escape(f_alias)}\.{re.escape(f_name)}\b",
+                    f_expr,
+                    inlined_sql,
+                    flags=re.IGNORECASE,
+                )
+            inlined_sql = re.sub(
+                rf"(?<![A-Za-z0-9_.])\b{re.escape(f_name)}\b",
+                f_expr,
+                inlined_sql,
+                flags=re.IGNORECASE,
+            )
+        resolved_metric_exprs.append(inlined_sql)
+        m_owner_match = re.match(r"^\s*([A-Za-z0-9_]+)\s*\.", cn.sql_text or "")
+        m_owner = m_owner_match.group(1).lower() if m_owner_match and m_owner_match.group(1).lower() in table_aliases else None
+        try:
+            inlined_ast = sqlglot.parse_one(inlined_sql, read="snowflake")
+            for agg_node in inlined_ast.find_all((exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Count)):
+                agg_aliases = {
+                    col.table.lower()
+                    for col in agg_node.find_all(exp.Column)
+                    if col.table and col.table.lower() in table_aliases
+                }
+                if len(agg_aliases) > 1:
+                    if m_owner is not None:
+                        owner_reaches_all = all(_can_reach_parent(m_owner, other_a) for other_a in agg_aliases)
+                    else:
+                        owner_reaches_all = any(
+                            all(_can_reach_parent(root_a, other_a) for other_a in agg_aliases)
+                            for root_a in agg_aliases
+                        )
+                    # Also check if an additive Sum/Avg adds or subtracts columns from two distinct table aliases
+                    has_cross_table_add_sub = False
+                    if isinstance(agg_node, (exp.Sum, exp.Avg)):
+                        for arith in agg_node.find_all((exp.Add, exp.Sub)):
+                            left_a = {
+                                c.table.lower()
+                                for c in arith.this.find_all(exp.Column)
+                                if c.table and c.table.lower() in table_aliases
+                            } if arith.this else set()
+                            right_a = {
+                                c.table.lower()
+                                for c in arith.expression.find_all(exp.Column)
+                                if c.table and c.table.lower() in table_aliases
+                            } if arith.expression else set()
+                            if left_a and right_a and left_a != right_a:
+                                has_cross_table_add_sub = True
+                                break
+                    if not owner_reaches_all or has_cross_table_add_sub:
+                        _add_diag(
+                            "SV_MULTI_FACT_FANOUT_RISK",
+                            "error",
+                            f"Metric '{cn.name}' aggregate '{agg_node.sql(dialect='snowflake')}' mixes columns across non-functionally-determined table grains ({', '.join(sorted(agg_aliases))}); pre-aggregate each fact table to shared parent grain before combining.",
+                        )
+        except Exception:
+            pass
+
     # Check required eligibility predicates (either explicit or from legacy reporting views in the store)
     effective_predicates: list[str] = list(required_predicates or [])
     if not effective_predicates:
@@ -406,14 +529,13 @@ def validate_semantic_view_ddl(
             for flist in alias_to_model_filters.values()
             for f in flist
         )
-        # Strip comments and any illegal top-level WHERE before checking whether the Semantic View legitimately preserves predicates inside FACTS/METRICS
-        uncommented_sv = _strip_sql_comments(raw_sql)
-        sv_without_top_where = re.sub(r"\)\s*WHERE\b[\s\S]*$", ")", uncommented_sv, flags=re.IGNORECASE)
+        # Only predicates reachable from METRICS (with their referenced FACTS inlined) or governed mart filters can discharge required_predicates
         norm_sv_exprs = " ".join(
-            _normalize_predicate_ast(f_item["expr"]) for f_item in facts_list
+            _normalize_predicate_ast(m_sql) for m_sql in resolved_metric_exprs
         ) + " " + " ".join(
-            _normalize_predicate_ast(cn.formula) for cn in child_nodes if cn.kind in {"measure", "dimension"}
-        ) + " " + re.sub(r"!=", "<>", re.sub(r"\b[a-zA-Z0-9_]+\.", "", " ".join(sv_without_top_where.lower().split())))
+            re.sub(r"!=", "<>", re.sub(r"\b[a-zA-Z0-9_]+\.", "", " ".join(_strip_sql_comments(m_sql).lower().split())))
+            for m_sql in resolved_metric_exprs
+        )
 
         for req_pred in effective_predicates:
             cleaned_req = _strip_sql_comments(req_pred)
@@ -424,7 +546,7 @@ def validate_semantic_view_ddl(
                     _add_diag(
                         "SV_DROPPED_ELIGIBILITY_FILTER",
                         "error",
-                        f"Required row-eligibility predicate '{conj}' is neither enforced in the underlying dbt mart nor in conditional Semantic View expressions.",
+                        f"Required row-eligibility predicate '{conj}' is neither enforced in the underlying dbt mart nor in metric-reachable conditional Semantic View expressions.",
                     )
 
     errors = [d for d in diagnostics if d["severity"] == "error"]
@@ -487,12 +609,44 @@ def validate_cortex_yaml(
             "Cortex YAML must declare a non-empty 'tables' list.",
         )
 
+    model_wide_cols: set[str] = set()
+    for tbl_pre in (tables_list if isinstance(tables_list, list) else []):
+        if not isinstance(tbl_pre, dict):
+            continue
+        bt_pre = tbl_pre.get("base_table")
+        pt_pre = str((bt_pre.get("table") if isinstance(bt_pre, dict) else None) or tbl_pre.get("name") or "").strip()
+        if not pt_pre:
+            continue
+        for mr_pre in store.rows(
+            "SELECT * FROM nodes WHERE kind IN ('model', 'source') AND LOWER(name) = LOWER(?)",
+            (pt_pre,),
+        ):
+            mn_pre = store._row_to_node(mr_pre)
+            for dc_pre in mn_pre.metadata.get("ddl_columns", []):
+                model_wide_cols.add(str(dc_pre["name"]).lower())
+            for cr_pre in store.rows(
+                "SELECT name FROM nodes WHERE kind = 'column' AND LOWER(file_path) = LOWER(?)",
+                (mn_pre.file_path,),
+            ):
+                model_wide_cols.add(str(cr_pre["name"]).lower())
+        for sec_pre in ("dimensions", "time_dimensions", "measures", "metrics", "facts"):
+            sv_pre = tbl_pre.get(sec_pre)
+            if isinstance(sv_pre, list):
+                for ci_pre in sv_pre:
+                    if isinstance(ci_pre, dict) and ci_pre.get("name"):
+                        model_wide_cols.add(str(ci_pre["name"]).lower())
+
     # Scan sample_values, verified_queries, and column grounding against store
-    for tbl in tables_list or []:
+    for tbl in (tables_list if isinstance(tables_list, list) else []):
         if not isinstance(tbl, dict):
             _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Each entry in 'tables' must be a mapping.")
             continue
-        base_tbl = tbl.get("base_table") or {}
+        raw_base_tbl = tbl.get("base_table")
+        if raw_base_tbl is not None and not isinstance(raw_base_tbl, dict):
+            _add_diag("SV_YAML_SCHEMA_ERROR", "error", "'base_table' must be a mapping.")
+            base_tbl: dict[str, Any] = {}
+        else:
+            base_tbl = raw_base_tbl or {}
         phys_table = str(base_tbl.get("table") or tbl.get("name") or "").strip()
         if not phys_table:
             _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Table entry in Cortex YAML is missing 'name' or 'base_table.table'.")
@@ -528,18 +682,27 @@ def validate_cortex_yaml(
 
         logical_names: set[str] = set()
         for section in ("dimensions", "time_dimensions", "measures", "metrics", "facts"):
-            for col_item in tbl.get(section) or []:
+            sec_val = tbl.get(section)
+            if sec_val is not None and not isinstance(sec_val, list):
+                _add_diag("SV_YAML_SCHEMA_ERROR", "error", f"Section '{section}' on table '{phys_table}' must be a list.")
+                continue
+            for col_item in sec_val or []:
                 if isinstance(col_item, dict) and col_item.get("name"):
                     logical_names.add(str(col_item["name"]).lower())
 
         for section in ("dimensions", "time_dimensions", "measures", "metrics", "facts"):
-            for col_item in tbl.get(section) or []:
+            sec_val = tbl.get(section)
+            if not isinstance(sec_val, list):
+                continue
+            for col_item in sec_val:
                 if not isinstance(col_item, dict):
+                    _add_diag("SV_YAML_SCHEMA_ERROR", "error", f"Items in '{section}' on table '{phys_table}' must be mappings.")
                     continue
                 c_name = str(col_item.get("name", ""))
                 c_expr = str(col_item.get("expr") or c_name).strip()
                 if store_cols and c_expr:
                     valid_refs = store_cols | logical_names
+                    valid_expr_refs = valid_refs | model_wide_cols
                     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c_expr):
                         if c_expr.lower() not in valid_refs:
                             _add_diag(
@@ -552,17 +715,25 @@ def validate_cortex_yaml(
                             expr_ast = sqlglot.parse_one(c_expr, read="snowflake")
                             for ref_col in expr_ast.find_all(exp.Column):
                                 rc_name = ref_col.name.lower()
-                                if rc_name and rc_name not in valid_refs:
+                                if rc_name and rc_name not in valid_expr_refs:
                                     _add_diag(
                                         "SV_CORTEX_UNKNOWN_COLUMN",
                                         "error",
                                         f"Cortex YAML {section} '{c_name}' expression '{c_expr}' references unknown column '{ref_col.name}' on table '{phys_table}'.",
                                     )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _add_diag(
+                                "SV_CORTEX_EXPRESSION_SYNTAX_ERROR",
+                                "error",
+                                f"Invalid SQL expression in Cortex YAML {section} '{c_name}': '{c_expr}' ({exc}).",
+                            )
 
                 is_pii, _ = is_pii_column_name(c_name)
-                for sv in col_item.get("sample_values") or []:
+                sv_list = col_item.get("sample_values")
+                if sv_list is not None and not isinstance(sv_list, list):
+                    _add_diag("SV_YAML_SCHEMA_ERROR", "error", f"'sample_values' for '{c_name}' must be a list.")
+                    sv_list = []
+                for sv in sv_list or []:
                     sv_str = str(sv)
                     if _EMAIL_LITERAL_RE.search(sv_str) or _SSN_LITERAL_RE.search(sv_str) or is_pii:
                         _add_diag(
@@ -571,8 +742,13 @@ def validate_cortex_yaml(
                             f"PII leak in sample_values for '{c_name}' ('<REDACTED_PII>'): Snowflake masking policies do not mask YAML sample_values metadata.",
                         )
 
-    for vq in doc.get("verified_queries") or []:
+    vqs_raw = doc.get("verified_queries")
+    if vqs_raw is not None and not isinstance(vqs_raw, list):
+        _add_diag("SV_YAML_SCHEMA_ERROR", "error", "'verified_queries' must be a list.")
+        vqs_raw = []
+    for vq in vqs_raw or []:
         if not isinstance(vq, dict):
+            _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Each entry in 'verified_queries' must be a mapping.")
             continue
         q_sql = str(vq.get("sql", ""))
         if _EMAIL_LITERAL_RE.search(q_sql) or _SSN_LITERAL_RE.search(q_sql):
@@ -597,10 +773,18 @@ def build_migration_slice(
     target_tables: list[str] | None = None,
     fmt: str = "xml",
 ) -> dict[str, Any]:
-    """Build a bounded <migration_slice> containing physical tables, PKs, cycle-free FK relationships, legacy view filters, and metric formulas."""
+    """Build a bounded <migration_slice> containing physical tables (induced via Steiner tree when target_tables are given), PKs, cycle-free FK relationships, legacy view filters, and metric formulas."""
     model_rows = store.rows("SELECT * FROM nodes WHERE kind = 'model' ORDER BY name")
     all_models = [store._row_to_node(r) for r in model_rows]
     wanted = {t.lower() for t in target_tables} if target_tables else set()
+
+    induced_ctx = None
+    induced_relation_ids: set[str] = set()
+    induced_legacy_ids: set[str] = set()
+    if wanted:
+        induced_ctx = _induce_relation_context(store, wanted, include_connected_legacy_views=True)
+        induced_relation_ids = set(induced_ctx.relation_ids)
+        induced_legacy_ids = set(induced_ctx.legacy_view_ids)
 
     physical_tables: list[dict[str, Any]] = []
     legacy_views: list[dict[str, Any]] = []
@@ -614,10 +798,10 @@ def build_migration_slice(
         ) and not m.metadata.get("ddl_table")
         if is_legacy_view:
             if wanted:
-                # Include legacy view if explicitly requested OR if it references any of the target tables
                 sql_low = m.sql_text.lower()
                 if (
-                    m.name.lower() not in wanted
+                    m.node_id not in induced_legacy_ids
+                    and m.name.lower() not in wanted
                     and m.qualified_name.lower() not in wanted
                     and not any(w.split(".")[-1] in sql_low for w in wanted)
                 ):
@@ -641,7 +825,12 @@ def build_migration_slice(
             )
             continue
 
-        if wanted and m.name.lower() not in wanted and m.qualified_name.lower() not in wanted:
+        if (
+            wanted
+            and m.node_id not in induced_relation_ids
+            and m.name.lower() not in wanted
+            and m.qualified_name.lower() not in wanted
+        ):
             continue
 
         # Generate clean unambiguous alias
@@ -728,11 +917,34 @@ def build_migration_slice(
                 }
             )
 
+    wanted_leaves = {w.split(".")[-1].lower() for w in wanted}
+    bridge_tables_added = [
+        pt["name"]
+        for pt in physical_tables
+        if pt["name"].lower() not in wanted
+        and pt["qualified_name"].lower() not in wanted
+        and pt["name"].split(".")[-1].lower() not in wanted_leaves
+    ]
+
     payload = {
         "target_view": target_view,
+        "tables": physical_tables,
         "physical_tables": physical_tables,
         "relationships": relationships,
         "legacy_views": legacy_views,
+        "steiner_induction": (
+            {
+                "algorithm": induced_ctx.algorithm,
+                "optimality": induced_ctx.optimality,
+                "connector_cost": induced_ctx.connector_cost,
+                "complete": induced_ctx.complete,
+                "induced_relation_ids": sorted(induced_ctx.relation_ids),
+                "bridge_tables_added": bridge_tables_added,
+                "connected_views": [lv["name"] for lv in legacy_views],
+            }
+            if induced_ctx is not None
+            else None
+        ),
     }
 
     if fmt == "json":
@@ -741,9 +953,13 @@ def build_migration_slice(
 
     lines = [f'<migration_slice target_view={_xml_attr(target_view)}>']
     lines.append("  <compiler_invariants>")
+    lines.append("    <rule code=\"SV_DDL_GRAMMAR\">Snowflake Semantic View syntax: CREATE OR REPLACE SEMANTIC VIEW <view_name> TABLES (<alias> AS <db.schema.table> PRIMARY KEY (<pk_cols>), ...) [RELATIONSHIPS (<rel_name> AS <child_alias> (<fk_cols>) REFERENCES <parent_alias> (<pk_cols>), ...)] [FACTS (<alias>.<fact> AS <row_expr>, ...)] DIMENSIONS (<alias>.<dim> AS <col_expr>, ...) METRICS (<alias>.<metric> AS <agg_expr>, ...);</rule>")
+    lines.append("    <rule code=\"SV_CORTEX_YAML_GRAMMAR\">Cortex Analyst YAML syntax: name: <str>, tables: [{name, base_table: {database, schema, table}, primary_key: {columns: [...]}, dimensions: [{name, expr, data_type}], time_dimensions: [{name, expr, data_type}], measures: [{name, expr, default_aggregation, data_type}]}], verified_queries: [{name, question, sql}].</rule>")
     lines.append("    <rule code=\"SV_NO_TOP_LEVEL_WHERE\">Never place a top-level WHERE clause on CREATE SEMANTIC VIEW; enforce eligibility predicates in governed dbt marts or conditional CASE WHEN facts/metrics.</rule>")
     lines.append("    <rule code=\"SV_MANY_TO_ONE_RELATIONSHIPS\">Every RELATIONSHIPS entry must point from child_alias (fk_cols) REFERENCES parent_alias (pk_cols) where parent_alias declares PRIMARY KEY (pk_cols) in TABLES and contains no self-references or cycles.</rule>")
     lines.append("    <rule code=\"SV_RATIO_OF_SUMS\">Non-additive metrics (NRR, GRR, margin, conversion rate) must be expressed as SUM(numerator) / NULLIF(SUM(denominator), 0), never AVG(ratio).</rule>")
+    lines.append("    <rule code=\"SV_MULTI_FACT_FANOUT_RISK\">Never mix columns from distinct fact grains inside a single aggregate function; keep each metric aggregate owned by a single fact grain or functionally determined parent.</rule>")
+    lines.append("    <rule code=\"SV_PII_GOVERNANCE\">Never expose raw PII columns (email, ssn, tax_id, phone, ipv4) in DIMENSIONS, FACTS, sample_values, or verified_queries unless masked/hashed.</rule>")
     lines.append("  </compiler_invariants>")
 
     lines.append("  <candidate_tables>")

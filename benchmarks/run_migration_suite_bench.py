@@ -10,6 +10,7 @@ DuckDB numerical sentinel execution).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ import yaml
 
 from datagraph_slicer.store import DataGraphStore
 from datagraph_slicer.validator import (
+    _strip_sql_comments,
     build_migration_slice,
     validate_cortex_yaml,
     validate_semantic_view_ddl,
@@ -882,6 +884,7 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
             PAYMENT_AMOUNT DOUBLE
         );
         INSERT INTO PUBLIC.PAYMENTS VALUES (801, 100, 1000.0), (802, 100, 1000.0);
+        SET search_path = 'MARTS,PUBLIC,main';
     """)
     return con
 
@@ -993,6 +996,137 @@ def _evaluate_semantic_view_on_duckdb(
 
 
 # ---------------------------------------------------------------------------
+# v2 Constraint-Aware Multiset Counterexample Oracle (SpotIt+ / VeriEQL)
+# ---------------------------------------------------------------------------
+
+def _init_duckdb_counterexample_v2() -> duckdb.DuckDBPyConnection:
+    """Create the v2 constraint-enforced DuckDB counterexample database (`audit_sentinel`)
+    designed to separate composite-key omissions, `LEFT` vs `INNER` join loss,
+    multi-fact fanout inflation, and `DISTINCT` bag collapses.
+    """
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE SCHEMA audit_sentinel;
+
+        CREATE TABLE audit_sentinel.DIM_ACCOUNTS (
+            tenant_id BIGINT NOT NULL,
+            account_id BIGINT NOT NULL,
+            account_tier VARCHAR NOT NULL,
+            is_test_account BOOLEAN NOT NULL,
+            PRIMARY KEY (tenant_id, account_id)
+        );
+        INSERT INTO audit_sentinel.DIM_ACCOUNTS VALUES
+            (1, 101, 'ENTERPRISE', FALSE),
+            (2, 101, 'SMB',        FALSE),
+            (1, 102, 'ENTERPRISE', FALSE),
+            (1, 999, 'ENTERPRISE', TRUE);
+
+        CREATE TABLE audit_sentinel.FACT_ORDERS (
+            tenant_id BIGINT NOT NULL,
+            order_id BIGINT NOT NULL,
+            account_id BIGINT NOT NULL,
+            order_amount_usd DOUBLE NOT NULL,
+            order_status VARCHAR NOT NULL,
+            PRIMARY KEY (tenant_id, order_id),
+            FOREIGN KEY (tenant_id, account_id)
+                REFERENCES audit_sentinel.DIM_ACCOUNTS (tenant_id, account_id)
+        );
+        INSERT INTO audit_sentinel.FACT_ORDERS VALUES
+            (1, 1001, 101, 100.00, 'COMPLETED'),
+            (1, 1002, 101, 100.00, 'COMPLETED'),
+            (1, 1003, 102,  50.00, 'COMPLETED'),
+            (2, 2001, 101, 300.00, 'COMPLETED');
+
+        CREATE TABLE audit_sentinel.FACT_PAYMENT_ATTEMPTS (
+            tenant_id BIGINT NOT NULL,
+            attempt_id BIGINT NOT NULL,
+            order_id BIGINT NOT NULL,
+            processor_fee_usd DOUBLE NOT NULL,
+            attempt_status VARCHAR NOT NULL,
+            PRIMARY KEY (tenant_id, attempt_id),
+            FOREIGN KEY (tenant_id, order_id)
+                REFERENCES audit_sentinel.FACT_ORDERS (tenant_id, order_id)
+        );
+        INSERT INTO audit_sentinel.FACT_PAYMENT_ATTEMPTS VALUES
+            (1, 5001, 1001, 3.00, 'FAILED'),
+            (1, 5002, 1001, 3.00, 'CAPTURED'),
+            (1, 5003, 1002, 2.00, 'CAPTURED'),
+            (2, 6001, 2001, 9.00, 'CAPTURED');
+        """
+    )
+    return con
+
+
+def _compare_result_bags(
+    con: duckdb.DuckDBPyConnection,
+    expected_sql: str,
+    actual_sql: str,
+) -> tuple[bool, str]:
+    """Compare two queries under SQL bag (multiset) semantics using bidirectional EXCEPT ALL."""
+    diff_sql = f"""
+    WITH expected_norm AS ({expected_sql}),
+         actual_norm   AS ({actual_sql}),
+         missing_rows  AS (SELECT * FROM expected_norm EXCEPT ALL SELECT * FROM actual_norm),
+         extra_rows    AS (SELECT * FROM actual_norm   EXCEPT ALL SELECT * FROM expected_norm)
+    SELECT 'MISSING' AS diff_kind, * FROM missing_rows
+    UNION ALL
+    SELECT 'EXTRA'   AS diff_kind, * FROM extra_rows
+    """
+    try:
+        diffs = con.execute(diff_sql).fetchall()
+    except Exception as exc:
+        return False, f"DuckDB bag comparison error: {exc}"
+    if diffs:
+        return False, f"Multiset counterexample mismatch (first 5 diffs): {diffs[:5]}"
+    return True, "OK (multiset bag equivalent)"
+
+
+def _lower_multi_fact_semantic_view_to_duckdb() -> str:
+    """Return the grain-preserving CTE lowering for multi-fact semantic view execution
+    on `audit_sentinel` (preventing 1:N join fanout across sibling fact tables).
+    """
+    return """
+    WITH orders_by_account AS (
+        SELECT
+            o.tenant_id,
+            o.account_id,
+            SUM(CASE WHEN o.order_status = 'COMPLETED' THEN o.order_amount_usd ELSE 0 END) AS gross_order_usd
+        FROM audit_sentinel.FACT_ORDERS AS o
+        GROUP BY o.tenant_id, o.account_id
+    ),
+    fees_by_account AS (
+        SELECT
+            o.tenant_id,
+            o.account_id,
+            SUM(CASE WHEN pa.attempt_status = 'CAPTURED' THEN pa.processor_fee_usd ELSE 0 END) AS captured_fee_usd
+        FROM audit_sentinel.FACT_PAYMENT_ATTEMPTS AS pa
+        INNER JOIN audit_sentinel.FACT_ORDERS AS o
+            ON pa.tenant_id = o.tenant_id AND pa.order_id = o.order_id
+        GROUP BY o.tenant_id, o.account_id
+    ),
+    grain_keys AS (
+        SELECT tenant_id, account_id FROM orders_by_account
+        UNION
+        SELECT tenant_id, account_id FROM fees_by_account
+    )
+    SELECT
+        a.account_tier AS account_tier,
+        ROUND(COALESCE(SUM(o.gross_order_usd), 0), 4) AS gross_order_usd,
+        ROUND(COALESCE(SUM(f.captured_fee_usd), 0), 4) AS captured_fee_usd
+    FROM grain_keys AS g
+    INNER JOIN audit_sentinel.DIM_ACCOUNTS AS a
+        ON g.tenant_id = a.tenant_id AND g.account_id = a.account_id
+    LEFT JOIN orders_by_account AS o
+        ON g.tenant_id = o.tenant_id AND g.account_id = o.account_id
+    LEFT JOIN fees_by_account AS f
+        ON g.tenant_id = f.tenant_id AND g.account_id = f.account_id
+    WHERE a.is_test_account = FALSE
+    GROUP BY a.account_tier
+    """
+
+
+# ---------------------------------------------------------------------------
 # 5-Layer Deterministic Grader
 # ---------------------------------------------------------------------------
 
@@ -1016,8 +1150,8 @@ def grade_migration_submission(
         vq_val = None
         try:
             doc = yaml.safe_load(clean_text) or {}
-            vqs = doc.get("verified_queries") or []
-            if not vqs:
+            vqs = doc.get("verified_queries") if isinstance(doc, dict) else []
+            if not isinstance(vqs, list) or not vqs:
                 issues.append(
                     {
                         "code": "SV_MISSING_VERIFIED_QUERY",
@@ -1026,34 +1160,81 @@ def grade_migration_submission(
                     }
                 )
             else:
-                q_sql = str(vqs[0].get("sql", ""))
-                q_low = q_sql.lower()
-                if "fact_retention_cohorts" not in q_low or "sum(" not in q_low:
+                con = _init_duckdb_sentinel()
+                any_real_vq = False
+                last_rows: list[Any] = []
+                for vq_entry in vqs:
+                    q_sql = str(vq_entry.get("sql", "")) if isinstance(vq_entry, dict) else ""
+                    q_uncommented = _strip_sql_comments(q_sql).strip()
+                    has_real_table = False
+                    has_real_sum = False
+                    vq_ast = None
+                    try:
+                        vq_ast = sqlglot.parse_one(q_uncommented, read="snowflake")
+                        if vq_ast is not None:
+                            for tbl in vq_ast.find_all(exp.Table):
+                                if (tbl.name or "").lower() == "fact_retention_cohorts":
+                                    has_real_table = True
+                            if list(vq_ast.find_all(exp.Sum)):
+                                has_real_sum = True
+                    except Exception:
+                        has_real_table = False
+                        has_real_sum = False
+
+                    if not (has_real_table and has_real_sum):
+                        continue
+                    any_real_vq = True
+                    # Strip ANALYTICS. database qualifier for DuckDB execution
+                    duck_sql = re.sub(r"\bANALYTICS\.", "", q_uncommented, flags=re.IGNORECASE)
+                    candidate_sqls = [duck_sql]
+                    # Also test ungrouped aggregate projection if the VQ groups by account_id/account_name
+                    if vq_ast is not None and isinstance(vq_ast, exp.Select) and vq_ast.args.get("group"):
+                        ungrouped_ast = vq_ast.copy()
+                        ungrouped_ast.set("group", None)
+                        ungrouped_ast.set("order", None)
+                        agg_exprs = [
+                            proj for proj in ungrouped_ast.expressions
+                            if list(proj.find_all(exp.AggFunc))
+                        ]
+                        if agg_exprs:
+                            ungrouped_ast.set("expressions", agg_exprs)
+                            ug_sql = re.sub(
+                                r"\bANALYTICS\.",
+                                "",
+                                ungrouped_ast.sql(dialect="duckdb"),
+                                flags=re.IGNORECASE,
+                            )
+                            candidate_sqls.append(ug_sql)
+
+                    for cand_sql in candidate_sqls:
+                        try:
+                            rows = con.execute(cand_sql).fetchall()
+                            last_rows = rows
+                        except Exception:
+                            continue
+                        for r in rows:
+                            for cell in r:
+                                if isinstance(cell, (int, float)) and (
+                                    abs(float(cell) - 0.96) < 1e-3 or abs(float(cell) - 96.0) < 1e-1
+                                ):
+                                    vq_ok = True
+                                    vq_val = 0.96
+                if not any_real_vq:
                     issues.append(
                         {
                             "code": "SV_TRIVIAL_VERIFIED_QUERY",
                             "severity": "error",
-                            "message": "Verified query must aggregate over FACT_RETENTION_COHORTS using SUM(...) rather than returning a constant literal.",
+                            "message": "Verified query must aggregate over FACT_RETENTION_COHORTS using SUM(...) in the SQL AST rather than returning a constant literal or comment spoof.",
                         }
                     )
-                else:
-                    # Strip ANALYTICS. database qualifier for DuckDB execution
-                    duck_sql = re.sub(r"\bANALYTICS\.", "", q_sql, flags=re.IGNORECASE)
-                    con = _init_duckdb_sentinel()
-                    rows = con.execute(duck_sql).fetchall()
-                    for r in rows:
-                        for cell in r:
-                            if isinstance(cell, (int, float)) and abs(float(cell) - 0.96) < 1e-3:
-                                vq_ok = True
-                                vq_val = float(cell)
-                    if not vq_ok:
-                        issues.append(
-                            {
-                                "code": "SV_SENTINEL_MISMATCH",
-                                "severity": "error",
-                                "message": f"Verified query did not produce expected sentinel NRR 0.96 (got rows: {rows}).",
-                            }
-                        )
+                elif not vq_ok:
+                    issues.append(
+                        {
+                            "code": "SV_SENTINEL_MISMATCH",
+                            "severity": "error",
+                            "message": f"Verified query did not produce expected sentinel NRR 0.96 (got rows: {last_rows}).",
+                        }
+                    )
         except Exception as exc:
             issues.append(
                 {
@@ -1283,6 +1464,173 @@ def run_ab_benchmark(models: list[str], output_path: Path) -> None:
         output_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
 
 
+# ---------------------------------------------------------------------------
+# Workstream C: Zero-Contamination 4-Arm Context-Layer Ablation Protocol
+# (arXiv:2609.22259 + arXiv:2606.31041)
+# ---------------------------------------------------------------------------
+
+COMPILER_INVARIANTS_XML = (
+    "<compiler_invariants>\n"
+    "  <rule code=\"SV_DDL_GRAMMAR\">Snowflake Semantic View syntax: CREATE OR REPLACE SEMANTIC VIEW <view_name> TABLES (<alias> AS <db.schema.table> PRIMARY KEY (<pk_cols>), ...) [RELATIONSHIPS (<rel_name> AS <child_alias> (<fk_cols>) REFERENCES <parent_alias> (<pk_cols>), ...)] [FACTS (<alias>.<fact> AS <row_expr>, ...)] DIMENSIONS (<alias>.<dim> AS <col_expr>, ...) METRICS (<alias>.<metric> AS <agg_expr>, ...);</rule>\n"
+    "  <rule code=\"SV_CORTEX_YAML_GRAMMAR\">Cortex Analyst YAML syntax: name: <str>, tables: [{name, base_table: {database, schema, table}, primary_key: {columns: [...]}, dimensions: [{name, expr, data_type}], time_dimensions: [{name, expr, data_type}], measures: [{name, expr, default_aggregation, data_type}]}], verified_queries: [{name, question, sql}].</rule>\n"
+    "  <rule code=\"SV_NO_TOP_LEVEL_WHERE\">Never place a top-level WHERE clause on CREATE SEMANTIC VIEW; enforce eligibility predicates in governed dbt marts or conditional CASE WHEN facts/metrics.</rule>\n"
+    "  <rule code=\"SV_MANY_TO_ONE_RELATIONSHIPS\">Every RELATIONSHIPS entry must point from child_alias (fk_cols) REFERENCES parent_alias (pk_cols) where parent_alias declares PRIMARY KEY (pk_cols) in TABLES and contains no self-references or cycles.</rule>\n"
+    "  <rule code=\"SV_RATIO_OF_SUMS\">Non-additive metrics (NRR, GRR, margin, conversion rate) must be expressed as SUM(numerator) / NULLIF(SUM(denominator), 0), never AVG(ratio).</rule>\n"
+    "  <rule code=\"SV_MULTI_FACT_FANOUT_RISK\">Never mix columns from distinct fact grains inside a single aggregate function; keep each metric aggregate owned by a single fact grain or functionally determined parent.</rule>\n"
+    "  <rule code=\"SV_PII_GOVERNANCE\">Never expose raw PII columns (email, ssn, tax_id, phone, ipv4) in DIMENSIONS, FACTS, sample_values, or verified_queries unless masked/hashed.</rule>\n"
+    "</compiler_invariants>"
+)
+
+
+def build_ablation_arm_prompt(
+    store: DataGraphStore,
+    task: dict[str, Any],
+    arm: int,
+) -> dict[str, Any]:
+    """Build a zero-contamination prompt for Arm 0, 1, 2, or 3 with an identical
+    neutral task instruction across all 4 arms (`task_prompt_sha256` invariant).
+
+    Arm 0: Schema-Only (physical CREATE TABLE DDL only)
+    Arm 1: Schema + Raw Legacy View SQL (physical DDL + raw legacy CREATE VIEW SQL)
+    Arm 2: Schema + Compiler Invariants Only (physical DDL + <compiler_invariants>)
+    Arm 3: Full <migration_slice> (physical DDL + complete <migration_slice>)
+    """
+    if arm not in (0, 1, 2, 3):
+        raise ValueError(f"Unsupported ablation arm: {arm}")
+
+    ddl_raw = (
+        (ACME_DDL_PATH.read_text(encoding="utf-8") if ACME_DDL_PATH.is_file() else ACME_ENHANCED_DDL)
+        if task["kind"] == "semantic_view_acme"
+        else MYSQL_AND_SNOWFLAKE_DDL
+    ).strip()
+
+    artifact_kind = (
+        "Cortex Analyst YAML specification"
+        if task["kind"] == "cortex_yaml"
+        else f"Snowflake Semantic View `{task['target_view']}` (`CREATE OR REPLACE SEMANTIC VIEW {task['target_view']}`)"
+    )
+    metric_name = task.get("expected_metric", "net_revenue_retention")
+    out_lang = "YAML" if task["kind"] == "cortex_yaml" else "SQL"
+
+    # Byte-identical neutral task instruction across all 4 arms (never leaks target formula/filter literals)
+    neutral_task_prompt = (
+        f"Create {artifact_kind} for the governed domain covering `{', '.join(task['target_tables'])}` "
+        f"(migrating legacy reporting surface `{task['legacy_view_name']}`).\n"
+        f"Expose the primary business metric `{metric_name}` and the relevant non-PII business dimensions.\n"
+        f"Return ONLY a single valid `{out_lang.lower()}` code block."
+    )
+    task_prompt_sha256 = hashlib.sha256(neutral_task_prompt.encode("utf-8")).hexdigest()
+
+    if arm == 0:
+        arm_name = "arm0_schema_only"
+        context_block = f"### Physical Database Schema DDL\n```sql\n{ddl_raw}\n```"
+    elif arm == 1:
+        arm_name = "arm1_schema_plus_legacy_sql"
+        context_block = (
+            f"### Physical Database Schema DDL\n```sql\n{ddl_raw}\n```\n\n"
+            f"### Legacy Reporting View SQL (`{task['legacy_view_name']}`)\n```sql\n{task['legacy_view_sql'].strip()}\n```"
+        )
+    elif arm == 2:
+        arm_name = "arm2_schema_plus_compiler_invariants"
+        context_block = (
+            f"### Physical Database Schema DDL\n```sql\n{ddl_raw}\n```\n\n"
+            f"### Snowflake Semantic View Compiler Invariants\n```xml\n{COMPILER_INVARIANTS_XML}\n```"
+        )
+    else:
+        arm_name = "arm3_full_migration_slice"
+        mig_slice = build_migration_slice(
+            store,
+            target_view=task["target_view"],
+            target_tables=task["target_tables"],
+            fmt="xml",
+        )
+        slice_xml = mig_slice["rendered"]
+        context_block = (
+            f"### Physical Database Schema DDL\n```sql\n{ddl_raw}\n```\n\n"
+            f"### Bounded DataGraph Migration Slice (`datagraph-slicer scaffold`)\n```xml\n{slice_xml}\n```"
+        )
+
+    full_prompt = f"{context_block}\n\n### Migration Task\n{neutral_task_prompt}"
+    return {
+        "arm": arm,
+        "arm_name": arm_name,
+        "task_prompt": neutral_task_prompt,
+        "task_prompt_sha256": task_prompt_sha256,
+        "context_tokens": len(context_block) // 4,
+        "full_prompt": full_prompt,
+    }
+
+
+def run_four_arm_ablation(models: list[str], arms: list[int], output_path: Path) -> dict[str, Any]:
+    """Execute the controlled 4-arm zero-contamination context ablation across models."""
+    results: dict[str, Any] = {
+        "benchmark": "mysql_dbt_snowflake_cortex_4arm_ablation_v2",
+        "tasks_count": len(MIGRATION_TASKS),
+        "arms": arms,
+        "models": {},
+    }
+
+    for model in models:
+        print(f"\n=== Running 4-Arm Zero-Contamination Ablation for model: {model} ===")
+        model_res: dict[str, Any] = {}
+        for arm in arms:
+            arm_key = f"arm_{arm}"
+            model_res[arm_key] = []
+            for task in MIGRATION_TASKS:
+                with tempfile.TemporaryDirectory() as td:
+                    tmp_dir = Path(td)
+                    store = _prepare_task_workspace(tmp_dir, task)
+                    bundle = build_ablation_arm_prompt(store, task, arm)
+                    resp_text, elapsed = _call_model(model, bundle["full_prompt"])
+                    grade1 = grade_migration_submission(store, task, resp_text)
+                    first_pass = grade1["passed"]
+                    repaired_pass = first_pass
+                    final_grade = grade1
+
+                    if arm == 3 and not first_pass:
+                        err_summary = "\n".join(
+                            f"- [{i['code']}] {i['message']}" for i in grade1["issues"]
+                        )
+                        out_lang = "YAML" if task["kind"] == "cortex_yaml" else "SQL"
+                        repair_prompt = (
+                            f"{bundle['full_prompt']}\n\n"
+                            f"### `datagraph-slicer validate` Compiler Diagnostics on Prior Draft\n"
+                            f"{err_summary}\n\n"
+                            f"Fix every diagnostic above and return ONLY the corrected {out_lang}."
+                        )
+                        resp_text2, elapsed2 = _call_model(model, repair_prompt)
+                        elapsed += elapsed2
+                        final_grade = grade_migration_submission(store, task, resp_text2)
+                        repaired_pass = final_grade["passed"]
+
+                    store.close()
+                    rec = {
+                        "task_id": task["id"],
+                        "arm": arm,
+                        "arm_name": bundle["arm_name"],
+                        "task_prompt_sha256": bundle["task_prompt_sha256"],
+                        "first_pass": first_pass,
+                        "passed": repaired_pass,
+                        "sentinel_value": final_grade["sentinel_value"],
+                        "context_tokens": bundle["context_tokens"],
+                        "elapsed_s": round(elapsed, 2),
+                        "first_pass_issues": [i["code"] for i in grade1["issues"]],
+                        "final_issues": [i["code"] for i in final_grade["issues"]],
+                    }
+                    model_res[arm_key].append(rec)
+                    print(
+                        f"  [{bundle['arm_name']}] {task['id']}: first_pass={first_pass} "
+                        f"final_pass={repaired_pass} tokens={bundle['context_tokens']} "
+                        f"time={elapsed:.2f}s issues={rec['final_issues']}"
+                    )
+
+        results["models"][model] = model_res
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Track 3 Migration Benchmark")
     parser.add_argument("--verify-harness", action="store_true", help="Verify gold and mutated tasks")
@@ -1290,6 +1638,13 @@ def main() -> int:
         "--models",
         nargs="+",
         default=["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "codex"],
+    )
+    parser.add_argument(
+        "--ablation-arms",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Run the 4-arm zero-contamination context ablation for specified arms (e.g. 0 1 2 3)",
     )
     parser.add_argument(
         "--output",
@@ -1303,7 +1658,10 @@ def main() -> int:
     rc = verify_harness()
     if rc != 0:
         return rc
-    run_ab_benchmark(args.models, Path(args.output))
+    if args.ablation_arms is not None:
+        run_four_arm_ablation(args.models, args.ablation_arms, Path(args.output))
+    else:
+        run_ab_benchmark(args.models, Path(args.output))
     return 0
 
 

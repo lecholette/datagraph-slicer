@@ -1,0 +1,1231 @@
+{
+  "benchmark": "mysql_dbt_snowflake_cortex_4arm_ablation_v2",
+  "tasks_count": 6,
+  "arms": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "models": {
+    "claude-haiku-5-5": {
+      "arm_0": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 0.0,
+          "context_tokens": 963,
+          "elapsed_s": 22.53,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 1700.0,
+          "context_tokens": 963,
+          "elapsed_s": 27.16,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 720.0,
+          "context_tokens": 963,
+          "elapsed_s": 13.4,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 0.6241975308641975,
+          "context_tokens": 963,
+          "elapsed_s": 13.55,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 5500.0,
+          "context_tokens": 425,
+          "elapsed_s": 16.91,
+          "first_pass_issues": [
+            "SV_SELF_REFERENTIAL_RELATIONSHIP",
+            "SV_SELF_REFERENTIAL_RELATIONSHIP",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_SELF_REFERENTIAL_RELATIONSHIP",
+            "SV_SELF_REFERENTIAL_RELATIONSHIP",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 963,
+          "elapsed_s": 38.24,
+          "first_pass_issues": [
+            "SV_MISSING_VERIFIED_QUERY"
+          ],
+          "final_issues": [
+            "SV_MISSING_VERIFIED_QUERY"
+          ]
+        }
+      ],
+      "arm_1": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1174,
+          "elapsed_s": 22.73,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1119,
+          "elapsed_s": 16.56,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 1094,
+          "elapsed_s": 12.54,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1121,
+          "elapsed_s": 25.99,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 528,
+          "elapsed_s": 18.11,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1164,
+          "elapsed_s": 24.8,
+          "first_pass_issues": [
+            "SV_MISSING_VERIFIED_QUERY"
+          ],
+          "final_issues": [
+            "SV_MISSING_VERIFIED_QUERY"
+          ]
+        }
+      ],
+      "arm_2": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 1700.0,
+          "context_tokens": 1441,
+          "elapsed_s": 20.39,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 800.0,
+          "context_tokens": 1441,
+          "elapsed_s": 17.48,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 720.0,
+          "context_tokens": 1441,
+          "elapsed_s": 14.77,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 0.17311475409836066,
+          "context_tokens": 1441,
+          "elapsed_s": 16.24,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 5500.0,
+          "context_tokens": 904,
+          "elapsed_s": 21.65,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1441,
+          "elapsed_s": 25.29,
+          "first_pass_issues": [
+            "SV_SENTINEL_MISMATCH"
+          ],
+          "final_issues": [
+            "SV_SENTINEL_MISMATCH"
+          ]
+        }
+      ],
+      "arm_3": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1940,
+          "elapsed_s": 14.52,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 2013,
+          "elapsed_s": 18.37,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 1885,
+          "elapsed_s": 14.11,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1877,
+          "elapsed_s": 10.72,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 1458,
+          "elapsed_s": 15.04,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1942,
+          "elapsed_s": 27.08,
+          "first_pass_issues": [],
+          "final_issues": []
+        }
+      ]
+    },
+    "claude-sonnet-5-5": {
+      "arm_0": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 1700.0,
+          "context_tokens": 963,
+          "elapsed_s": 19.68,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 1700.0,
+          "context_tokens": 963,
+          "elapsed_s": 28.34,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 720.0,
+          "context_tokens": 963,
+          "elapsed_s": 22.35,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 963,
+          "elapsed_s": 19.82,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 1500.0,
+          "context_tokens": 425,
+          "elapsed_s": 19.09,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER"
+          ]
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 963,
+          "elapsed_s": 26.45,
+          "first_pass_issues": [
+            "SV_VQ_EXECUTION_ERROR"
+          ],
+          "final_issues": [
+            "SV_VQ_EXECUTION_ERROR"
+          ]
+        }
+      ],
+      "arm_1": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1174,
+          "elapsed_s": 18.36,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1119,
+          "elapsed_s": 17.47,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 1094,
+          "elapsed_s": 15.74,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1121,
+          "elapsed_s": 16.6,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 528,
+          "elapsed_s": 17.22,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1164,
+          "elapsed_s": 21.92,
+          "first_pass_issues": [],
+          "final_issues": []
+        }
+      ],
+      "arm_2": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 1200.0,
+          "context_tokens": 1441,
+          "elapsed_s": 12.62,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 200.0,
+          "context_tokens": 1441,
+          "elapsed_s": 18.26,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 720.0,
+          "context_tokens": 1441,
+          "elapsed_s": 12.74,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 0.17311475409836066,
+          "context_tokens": 1441,
+          "elapsed_s": 13.83,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 1500.0,
+          "context_tokens": 904,
+          "elapsed_s": 12.8,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER"
+          ]
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1441,
+          "elapsed_s": 23.08,
+          "first_pass_issues": [
+            "SV_SENTINEL_MISMATCH"
+          ],
+          "final_issues": [
+            "SV_SENTINEL_MISMATCH"
+          ]
+        }
+      ],
+      "arm_3": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1940,
+          "elapsed_s": 13.08,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 2013,
+          "elapsed_s": 13.06,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 1885,
+          "elapsed_s": 10.46,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1877,
+          "elapsed_s": 8.23,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 1458,
+          "elapsed_s": 10.3,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1942,
+          "elapsed_s": 27.6,
+          "first_pass_issues": [
+            "SV_CORTEX_UNKNOWN_COLUMN",
+            "SV_CORTEX_UNKNOWN_COLUMN"
+          ],
+          "final_issues": []
+        }
+      ]
+    },
+    "codex": {
+      "arm_0": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 0.0,
+          "context_tokens": 963,
+          "elapsed_s": 21.23,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 963,
+          "elapsed_s": 38.41,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 720.0,
+          "context_tokens": 963,
+          "elapsed_s": 25.74,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 0.6241975308641975,
+          "context_tokens": 963,
+          "elapsed_s": 21.98,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 425,
+          "elapsed_s": 21.93,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 0,
+          "arm_name": "arm0_schema_only",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 963,
+          "elapsed_s": 37.47,
+          "first_pass_issues": [
+            "SV_MISSING_VERIFIED_QUERY"
+          ],
+          "final_issues": [
+            "SV_MISSING_VERIFIED_QUERY"
+          ]
+        }
+      ],
+      "arm_1": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1174,
+          "elapsed_s": 27.36,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1119,
+          "elapsed_s": 21.35,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 1094,
+          "elapsed_s": 21.69,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1121,
+          "elapsed_s": 26.85,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 528,
+          "elapsed_s": 22.67,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 1,
+          "arm_name": "arm1_schema_plus_legacy_sql",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1164,
+          "elapsed_s": 38.36,
+          "first_pass_issues": [
+            "SV_CORTEX_UNKNOWN_COLUMN",
+            "SV_CORTEX_UNKNOWN_COLUMN",
+            "SV_MISSING_VERIFIED_QUERY"
+          ],
+          "final_issues": [
+            "SV_CORTEX_UNKNOWN_COLUMN",
+            "SV_CORTEX_UNKNOWN_COLUMN",
+            "SV_MISSING_VERIFIED_QUERY"
+          ]
+        }
+      ],
+      "arm_2": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 0.0,
+          "context_tokens": 1441,
+          "elapsed_s": 13.71,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 800.0,
+          "context_tokens": 1441,
+          "elapsed_s": 22.29,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 720.0,
+          "context_tokens": 1441,
+          "elapsed_s": 15.11,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 0.17311475409836066,
+          "context_tokens": 1441,
+          "elapsed_s": 14.73,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": 5500.0,
+          "context_tokens": 904,
+          "elapsed_s": 15.12,
+          "first_pass_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ],
+          "final_issues": [
+            "SV_DROPPED_ELIGIBILITY_FILTER",
+            "SV_SENTINEL_EXECUTION_FAILURE"
+          ]
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 2,
+          "arm_name": "arm2_schema_plus_compiler_invariants",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": false,
+          "passed": false,
+          "sentinel_value": null,
+          "context_tokens": 1441,
+          "elapsed_s": 29.76,
+          "first_pass_issues": [
+            "SV_TRIVIAL_VERIFIED_QUERY"
+          ],
+          "final_issues": [
+            "SV_TRIVIAL_VERIFIED_QUERY"
+          ]
+        }
+      ],
+      "arm_3": [
+        {
+          "task_id": "M01_mysql_cdc_staging_survival",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "908edecf39aa8546e32580bc98b65886e9cba52f1909519b84053bab6449bf40",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 1940,
+          "elapsed_s": 18.34,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M02_payment_attempts_fanout_bridge",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "154b93c6bf96f306f95a8cb2ba8f6785ecc33d4878fde545ffb3581897a6673a",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 300.0,
+          "context_tokens": 2013,
+          "elapsed_s": 15.46,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M03_multi_currency_fx_normalization",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "7f71ada2f5162df2fc26371ff0cfc0a7bd0d0d16af0022925d2fe41aee16b6e8",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 220.0,
+          "context_tokens": 1885,
+          "elapsed_s": 14.7,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M04_nrr_ratio_of_sums_and_top_level_where",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "285e66b573211e98409dec74fe7645b02aaccbf545cc10d467d119d8f99cae2d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1877,
+          "elapsed_s": 13.19,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M05_acme_insurance_ddl_to_semantic_view",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "324921b418c95e6ab9e1359ebf8231678baacd830829b4abbcd9bbae9306f07d",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 1500.0,
+          "context_tokens": 1458,
+          "elapsed_s": 14.4,
+          "first_pass_issues": [],
+          "final_issues": []
+        },
+        {
+          "task_id": "M06_cortex_analyst_yaml_pii_and_verified_queries",
+          "arm": 3,
+          "arm_name": "arm3_full_migration_slice",
+          "task_prompt_sha256": "21044419f87bcf3389bec076efbe37c32b0136d4081f94b6ad37240443e33418",
+          "first_pass": true,
+          "passed": true,
+          "sentinel_value": 0.96,
+          "context_tokens": 1942,
+          "elapsed_s": 29.02,
+          "first_pass_issues": [],
+          "final_issues": []
+        }
+      ]
+    }
+  }
+}
