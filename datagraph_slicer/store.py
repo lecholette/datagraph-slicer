@@ -437,26 +437,27 @@ class DataGraphStore:
         return self._row_to_node(rows[0])
 
     @staticmethod
-    def _row_to_node(row: sqlite3.Row) -> DataNode:
+    def _row_to_node(db_row: sqlite3.Row) -> DataNode:
+        vals = tuple(db_row)
         return DataNode(
-            node_id=str(row["node_id"]),
-            kind=str(row["kind"]),
-            name=str(row["name"]),
-            qualified_name=str(row["qualified_name"]),
-            domain=str(row["domain"]),
-            layer=str(row["layer"]),
-            file_path=str(row["file_path"]),
-            grain=str(row["grain"]),
-            primary_key=str(row["primary_key"]),
-            formula=str(row["formula"]),
-            critical_invariant=str(row["critical_invariant"]),
-            data_type=str(row["data_type"]),
-            pii_tag=str(row["pii_tag"]),
-            unmasked_pii=bool(row["unmasked_pii"]),
-            sql_text=str(row["sql_text"]),
-            filters=tuple(json.loads(row["filters_json"] or "[]")),
-            joins=tuple(json.loads(row["joins_json"] or "[]")),
-            metadata=json.loads(row["metadata_json"] or "{}"),
+            node_id=str(vals[0]),
+            kind=str(vals[1]),
+            name=str(vals[2]),
+            qualified_name=str(vals[3]),
+            domain=str(vals[4]),
+            layer=str(vals[5]),
+            file_path=str(vals[6]),
+            grain=str(vals[7]),
+            primary_key=str(vals[8]),
+            formula=str(vals[9]),
+            critical_invariant=str(vals[10]),
+            data_type=str(vals[11]),
+            pii_tag=str(vals[12]),
+            unmasked_pii=bool(vals[13]),
+            sql_text=str(vals[14]),
+            filters=tuple(json.loads(vals[15] or "[]")),
+            joins=tuple(json.loads(vals[16] or "[]")),
+            metadata=json.loads(vals[17] or "{}"),
         )
 
     def resolve_anchor(

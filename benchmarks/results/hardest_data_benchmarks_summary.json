@@ -1,5 +1,5 @@
 {
-  "benchmark": "hardest_enterprise_data_benchmarks_2026_v1",
+  "benchmark": "hardest_enterprise_data_benchmarks_2026_v2_uncontaminated",
   "sources": [
     "Spider 2.0-Snow (xlang-ai/Spider2/spider2-snow)",
     "ADE-bench (dbt-labs/ade-bench)",
@@ -13,67 +13,107 @@
           "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
           "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
           "mode": "baseline",
-          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
-          "first_pass": false,
-          "passed": false,
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
           "context_tokens": 4668,
-          "elapsed_s": 14.95,
-          "diagnostic": "EXCEPT ALL bag mismatch (8 differing rows): expected [('Silicon Valley Bridge Bank', 88.0), ('Signature Bank NY', 85.0), ('First Republic Bank', 68.0), ('Comerica Bank', 55.0)], got [('Silicon Valley Bridge Bank', 99.88), ('Signature Bank NY', 99.85), ('First Republic Bank', 99.68), ('Comerica Bank', 99.55)]"
+          "elapsed_s": 18.56,
+          "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
-          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
           "mode": "baseline",
-          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
           "first_pass": false,
           "passed": false,
           "context_tokens": 4187,
-          "elapsed_s": 21.54,
-          "diagnostic": "DuckDB execution error: Catalog Error: Table with name WIPO_FIELD does not exist!\nDid you mean \"WIPO\"?\n\nLINE 21:           JOIN WIPO_FIELD wf\n                        ^^^^^^^^^^^^^"
+          "elapsed_s": 17.26,
+          "diagnostic": "SQL syntax parse error: Required keyword: 'this' missing for <class 'sqlglot.expressions.core.Alias'>. Line 6, Col: 63.\n  \n        p.title,\n        p.abstract,\n        CAST(p.date, 'YYYY-MM-DD' AS DATE) AS publication_date\u001b[4m,\u001b[0m\n        CAST(a.date, 'YYYY-MM-DD' AS DATE) AS filing_date\n    FROM PATENT p\n    JOIN APPLICATION a\n"
         },
         {
           "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
           "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
           "mode": "baseline",
-          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
-          "first_pass": false,
-          "passed": false,
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
           "context_tokens": 2273,
-          "elapsed_s": 13.19,
-          "diagnostic": "DuckDB execution error: Binder Error: Referenced column \"category\" not found in FROM clause!\nCandidate bindings: \"lap_type\", \"position\"\n\nLINE 10:   AND category IN ('Retirements', 'Pit Stops', 'Start-Related...\n               ^^^^^^^^"
+          "elapsed_s": 34.87,
+          "diagnostic": "OK"
         },
         {
           "task_id": "ADE_F1003_TIE_BREAKING_RCA",
           "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
           "mode": "baseline",
-          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
-          "first_pass": false,
-          "passed": false,
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
           "context_tokens": 7879,
-          "elapsed_s": 30.6,
-          "diagnostic": "DuckDB execution error: Catalog Error: Table with name \"f1.main.stg_f1_dataset__results\" does not exist because schema \"f1.main\" does not exist.\n\nLINE 4: with driver_metrics as (\n                    ^"
+          "elapsed_s": 33.04,
+          "diagnostic": "OK"
         },
         {
           "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
           "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
           "mode": "baseline",
-          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
           "first_pass": false,
           "passed": false,
           "context_tokens": 9277,
-          "elapsed_s": 7.02,
+          "elapsed_s": 10.93,
           "diagnostic": "EXCEPT ALL bag mismatch (3 differing rows): expected [('WS_100', 'U_01', 'Engineering', 'admin'), ('WS_100', 'U_02', 'Finance', 'member'), ('WS_300', 'U_09', 'Platform', 'owner')], got []"
         },
         {
           "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
           "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
           "mode": "baseline",
-          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
-          "first_pass": false,
-          "passed": false,
-          "context_tokens": 670,
-          "elapsed_s": 11.01,
-          "diagnostic": "EXCEPT ALL bag mismatch (2 differing rows): expected [('ENTERPRISE', 300.0, 7.0), ('MID_MARKET', 50.0, 1.0)], got []"
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1313,
+          "elapsed_s": 18.03,
+          "diagnostic": "OK"
         }
       ],
       "with_datagraph_slicer": [
@@ -81,66 +121,214 @@
           "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
           "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 573,
-          "elapsed_s": 10.79,
+          "context_tokens": 2022,
+          "elapsed_s": 15.34,
           "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
-          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 655,
-          "elapsed_s": 17.02,
+          "context_tokens": 1084,
+          "elapsed_s": 24.45,
           "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
           "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 617,
-          "elapsed_s": 18.63,
+          "context_tokens": 1491,
+          "elapsed_s": 26.04,
           "diagnostic": "OK"
         },
         {
           "task_id": "ADE_F1003_TIE_BREAKING_RCA",
           "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
-          "first_pass": true,
-          "passed": true,
-          "context_tokens": 2387,
-          "elapsed_s": 8.55,
-          "diagnostic": "OK"
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 1,
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 3068,
+          "elapsed_s": 75.34,
+          "diagnostic": "DuckDB execution error: Catalog Error: Scalar Function with name array_construct does not exist!\nDid you mean \"array_concat\"?\n\nLINE 39:          TO_JSON(ARRAY_CONSTRUCT(driver_full_name, fastest_laps)) AS o\n                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"
         },
         {
           "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
           "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 835,
-          "elapsed_s": 6.5,
+          "context_tokens": 1513,
+          "elapsed_s": 8.04,
           "diagnostic": "OK"
         },
         {
           "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
           "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 417,
-          "elapsed_s": 8.94,
+          "context_tokens": 1594,
+          "elapsed_s": 13.85,
+          "diagnostic": "OK"
+        }
+      ],
+      "with_execution_repair_2shot": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 2022,
+          "elapsed_s": 15.34,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1084,
+          "elapsed_s": 24.45,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1491,
+          "elapsed_s": 26.04,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 2,
+          "first_pass": false,
+          "passed": true,
+          "context_tokens": 3068,
+          "elapsed_s": 120.83,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1513,
+          "elapsed_s": 8.04,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1594,
+          "elapsed_s": 13.85,
           "diagnostic": "OK"
         }
       ]
@@ -151,66 +339,106 @@
           "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
           "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
           "mode": "baseline",
-          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
-          "first_pass": false,
-          "passed": false,
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
           "context_tokens": 4668,
-          "elapsed_s": 10.49,
-          "diagnostic": "EXCEPT ALL bag mismatch (8 differing rows): expected [('Silicon Valley Bridge Bank', 88.0), ('Signature Bank NY', 85.0), ('First Republic Bank', 68.0), ('Comerica Bank', 55.0)], got [('Silicon Valley Bridge Bank', 99.88), ('Signature Bank NY', 99.85), ('First Republic Bank', 99.68), ('Comerica Bank', 99.55)]"
+          "elapsed_s": 11.12,
+          "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
-          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
           "mode": "baseline",
-          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
           "context_tokens": 4187,
-          "elapsed_s": 11.4,
+          "elapsed_s": 13.21,
           "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
           "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
           "mode": "baseline",
-          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
           "first_pass": false,
           "passed": false,
           "context_tokens": 2273,
-          "elapsed_s": 15.29,
-          "diagnostic": "EXCEPT ALL bag mismatch (3 differing rows): expected [('Start-Related', 2), ('On-Track', 2), ('Pit Stops', 1), ('Retirements', 1)], got [('On-Track', 1), ('Pit Stops', 1), ('Retirements', 1)]"
+          "elapsed_s": 17.02,
+          "diagnostic": "EXCEPT ALL bag mismatch (2 differing rows): expected [('On-Track', 2), ('Pit Stops', 1), ('Retirements', 1), ('Start-Related', 2)], got [('On-Track', 1), ('Pit Stops', 1), ('Retirements', 1)]"
         },
         {
           "task_id": "ADE_F1003_TIE_BREAKING_RCA",
           "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
           "mode": "baseline",
-          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
-          "first_pass": false,
-          "passed": false,
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
           "context_tokens": 7879,
-          "elapsed_s": 35.31,
-          "diagnostic": "EXCEPT ALL bag mismatch (2 differing rows): expected [('most_fastest_laps',), ('oldest_race_winners_in_modern_era',), ('most_retirements',), ('most_wins',)], got [('most_fastest_laps',), ('most_races',), ('most_wins',), ('oldest_race_winners_in_modern_era',)]"
+          "elapsed_s": 14.04,
+          "diagnostic": "OK"
         },
         {
           "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
           "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
           "mode": "baseline",
-          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
           "first_pass": false,
           "passed": false,
           "context_tokens": 9277,
-          "elapsed_s": 3.94,
+          "elapsed_s": 4.22,
           "diagnostic": "EXCEPT ALL bag mismatch (3 differing rows): expected [('WS_100', 'U_01', 'Engineering', 'admin'), ('WS_100', 'U_02', 'Finance', 'member'), ('WS_300', 'U_09', 'Platform', 'owner')], got []"
         },
         {
           "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
           "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
           "mode": "baseline",
-          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 670,
-          "elapsed_s": 8.37,
+          "context_tokens": 1313,
+          "elapsed_s": 7.64,
           "diagnostic": "OK"
         }
       ],
@@ -219,66 +447,214 @@
           "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
           "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 573,
-          "elapsed_s": 6.3,
+          "context_tokens": 2022,
+          "elapsed_s": 9.33,
           "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
-          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 655,
-          "elapsed_s": 11.18,
+          "context_tokens": 1084,
+          "elapsed_s": 14.34,
           "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
           "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 617,
-          "elapsed_s": 11.74,
+          "context_tokens": 1491,
+          "elapsed_s": 15.77,
           "diagnostic": "OK"
         },
         {
           "task_id": "ADE_F1003_TIE_BREAKING_RCA",
           "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 2387,
-          "elapsed_s": 4.52,
+          "context_tokens": 3068,
+          "elapsed_s": 14.42,
           "diagnostic": "OK"
         },
         {
           "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
           "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 835,
-          "elapsed_s": 3.71,
+          "context_tokens": 1513,
+          "elapsed_s": 4.38,
           "diagnostic": "OK"
         },
         {
           "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
           "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 417,
-          "elapsed_s": 5.63,
+          "context_tokens": 1594,
+          "elapsed_s": 8.75,
+          "diagnostic": "OK"
+        }
+      ],
+      "with_execution_repair_2shot": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 2022,
+          "elapsed_s": 9.33,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1084,
+          "elapsed_s": 14.34,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1491,
+          "elapsed_s": 15.77,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 3068,
+          "elapsed_s": 14.42,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1513,
+          "elapsed_s": 4.38,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1594,
+          "elapsed_s": 8.75,
           "diagnostic": "OK"
         }
       ]
@@ -289,67 +665,107 @@
           "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
           "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
           "mode": "baseline",
-          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
-          "first_pass": false,
-          "passed": false,
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
           "context_tokens": 4668,
-          "elapsed_s": 21.29,
-          "diagnostic": "EXCEPT ALL bag mismatch (8 differing rows): expected [('Silicon Valley Bridge Bank', 88.0), ('Signature Bank NY', 85.0), ('First Republic Bank', 68.0), ('Comerica Bank', 55.0)], got [('Silicon Valley Bridge Bank', 99.88), ('Signature Bank NY', 99.85), ('First Republic Bank', 99.68), ('Comerica Bank', 99.55)]"
+          "elapsed_s": 18.04,
+          "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
-          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
           "mode": "baseline",
-          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
           "first_pass": false,
           "passed": false,
           "context_tokens": 4187,
-          "elapsed_s": 25.44,
-          "diagnostic": "DuckDB execution error: Catalog Error: Table with name WIPO_FIELD does not exist!\nDid you mean \"WIPO\"?\n\nLINE 23:           JOIN WIPO_FIELD f\n                        ^^^^^^^^^^^^"
+          "elapsed_s": 23.17,
+          "diagnostic": "DuckDB execution error: Catalog Error: Scalar Function with name regexp_like does not exist!\nDid you mean \"regexp_replace\"?\n\nLINE 25:                 REGEXP_LIKE(c.\"subsection_id\", 'C(0?[5-9]|1[0-3])')\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"
         },
         {
           "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
           "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
           "mode": "baseline",
-          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
-          "first_pass": false,
-          "passed": false,
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
           "context_tokens": 2273,
-          "elapsed_s": 23.63,
-          "diagnostic": "EXCEPT ALL bag mismatch (4 differing rows): expected [('Start-Related', 2), ('On-Track', 2), ('Pit Stops', 1), ('Retirements', 1)], got [('On-Track', 1), ('Start-Related', 3), ('Pit Stops', 1), ('Retirements', 1)]"
+          "elapsed_s": 31.17,
+          "diagnostic": "OK"
         },
         {
           "task_id": "ADE_F1003_TIE_BREAKING_RCA",
           "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
           "mode": "baseline",
-          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
-          "first_pass": false,
-          "passed": false,
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
           "context_tokens": 7879,
-          "elapsed_s": 21.54,
-          "diagnostic": "DuckDB execution error: Catalog Error: Table with name \"f1.main.stg_f1_dataset__results\" does not exist because schema \"f1.main\" does not exist.\n\nLINE 10:     SELECT 'most_pole_positions', pole_positions, 20\n                                                         ^"
+          "elapsed_s": 22.28,
+          "diagnostic": "OK"
         },
         {
           "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
           "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
           "mode": "baseline",
-          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
           "first_pass": false,
           "passed": false,
           "context_tokens": 9277,
-          "elapsed_s": 8.96,
+          "elapsed_s": 10.44,
           "diagnostic": "EXCEPT ALL bag mismatch (3 differing rows): expected [('WS_100', 'U_01', 'Engineering', 'admin'), ('WS_100', 'U_02', 'Finance', 'member'), ('WS_300', 'U_09', 'Platform', 'owner')], got []"
         },
         {
           "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
           "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
           "mode": "baseline",
-          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
-          "first_pass": false,
-          "passed": false,
-          "context_tokens": 670,
-          "elapsed_s": 10.31,
-          "diagnostic": "EXCEPT ALL bag mismatch (2 differing rows): expected [('ENTERPRISE', 300.0, 7.0), ('MID_MARKET', 50.0, 1.0)], got []"
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1313,
+          "elapsed_s": 14.74,
+          "diagnostic": "OK"
         }
       ],
       "with_datagraph_slicer": [
@@ -357,66 +773,214 @@
           "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
           "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 573,
-          "elapsed_s": 12.25,
+          "context_tokens": 2022,
+          "elapsed_s": 17.69,
           "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
-          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 655,
-          "elapsed_s": 24.6,
+          "context_tokens": 1084,
+          "elapsed_s": 23.27,
           "diagnostic": "OK"
         },
         {
           "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
           "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 617,
-          "elapsed_s": 20.09,
+          "context_tokens": 1491,
+          "elapsed_s": 21.69,
           "diagnostic": "OK"
         },
         {
           "task_id": "ADE_F1003_TIE_BREAKING_RCA",
           "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 2387,
-          "elapsed_s": 8.13,
+          "context_tokens": 3068,
+          "elapsed_s": 21.4,
           "diagnostic": "OK"
         },
         {
           "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
           "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 835,
-          "elapsed_s": 8.51,
+          "context_tokens": 1513,
+          "elapsed_s": 8.58,
           "diagnostic": "OK"
         },
         {
           "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
           "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
           "mode": "with_datagraph_slicer",
-          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
           "first_pass": true,
           "passed": true,
-          "context_tokens": 417,
-          "elapsed_s": 14.95,
+          "context_tokens": 1594,
+          "elapsed_s": 15.0,
+          "diagnostic": "OK"
+        }
+      ],
+      "with_execution_repair_2shot": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "FINANCIAL_INSTITUTION_TIMESERIES",
+            "FINANCIAL_INSTITUTION_ATTRIBUTES",
+            "FINANCIAL_INSTITUTION_ENTITIES",
+            "BANK_FOR_INTERNATIONAL_SETTLEMENTS_TIMESERIES"
+          ],
+          "public_bundle_sha256": "398b692907d53233b7d3b0d077a1e9e08155620c1bc596a9eb93916312f59d07",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 2022,
+          "elapsed_s": 17.69,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + forward_backward_citation.md)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "PATENT",
+            "APPLICATION"
+          ],
+          "public_bundle_sha256": "32b5b3e3532d3ad8f738445a7e01bf92dab290333d2257ba3ecbf24e445e6795",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1084,
+          "elapsed_s": 23.27,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "PIT_STOPS",
+            "LAP_POSITIONS",
+            "RETIREMENTS",
+            "RESULTS"
+          ],
+          "public_bundle_sha256": "8173bd18fda098df32edf02f03fe9a0aab658b7cec8bf42fa834a71e01094f61",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1491,
+          "elapsed_s": 21.69,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "most_fastest_laps",
+            "most_laps",
+            "oldest_race_winners_in_modern_era",
+            "most_podiums",
+            "most_pole_positions",
+            "most_races",
+            "most_retirements",
+            "most_wins"
+          ],
+          "public_bundle_sha256": "fbb660ca65c734bee5bfa6a8788fa3f0b072e793a08f35eee3222f46de5208fa",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 3068,
+          "elapsed_s": 21.4,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "int_workspace_roster"
+          ],
+          "public_bundle_sha256": "f410687f7c01206a9dfaed5f9a1ed4519ceaf6d9e5dc00b8a0d304c54325779c",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1513,
+          "elapsed_s": 8.58,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "with_execution_repair_2shot",
+          "routed_models": [
+            "FACT_ORDERS",
+            "FACT_PAYMENT_ATTEMPTS",
+            "DIM_ACCOUNTS"
+          ],
+          "public_bundle_sha256": "c1f00410d0888bfad444b77d80f67640002a353ce1fd5183cc6f339978596a24",
+          "attempts": 1,
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 1594,
+          "elapsed_s": 15.0,
           "diagnostic": "OK"
         }
       ]

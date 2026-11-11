@@ -1358,6 +1358,146 @@ def test_codex_astra_readiness_audit_probes(tmp_path: Path) -> None:
         assert _assess_join_fan_out_risk(store_fo, "JOIN PARENT AS p ON x.tenant_id=p.tenant_id AND x.id=p.id") == "none"
         assert _assess_join_fan_out_risk(store_fo, "JOIN PARENT AS p ON x.tenant_id=p.tenant_id AND x.id>p.id") == "possible"
         assert _assess_join_fan_out_risk(store_fo, "JOIN PARENT AS p ON x.tenant_id=p.tenant_id OR x.id=p.id") == "possible"
+        assert _assess_join_fan_out_risk(store_fo, "JOIN PARENT AS p ON tenant_id=tenant_id AND id=id") == "possible"
+        assert _assess_join_fan_out_risk(store_fo, "JOIN PARENT AS p ON p.tenant_id=p.tenant_id AND p.id=p.id") == "possible"
+
+
+def test_codex_astra_anti_overfitting_and_ub_mode_probes(tmp_path: Path) -> None:
+    """Verify all anti-overfitting, multi-table DDL column isolation, CASE ELSE/addend, DDL.csv collision, and grader isolation probes."""
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from benchmarks.run_hardest_data_benchmarks import (
+        HARDEST_BENCHMARK_TASKS,
+        _build_public_task_bundle,
+        grade_task_sql,
+    )
+    from datagraph_slicer.ingestor import extract_workspace, parse_semantic_view_sql
+    from datagraph_slicer.slicer import slice_semantic_context
+    from datagraph_slicer.validator import (
+        build_migration_slice,
+        validate_cortex_yaml,
+        validate_semantic_view_ddl,
+    )
+
+    # 1. Benchmark tasks have zero hardcoded slicer_hints or slice_tables, and reject SELECT * FROM __gold_v
+    for t in HARDEST_BENCHMARK_TASKS:
+        assert "slicer_hints" not in t
+        assert "slice_tables" not in t
+        bundle, sha = _build_public_task_bundle(t)
+        assert len(sha) == 64 and t["task_prompt"] in bundle
+        ok_cheese, _ = grade_task_sql(t, "SELECT * FROM __gold_v")
+        assert ok_cheese is False
+
+    # 2. Multi-table DDL column isolation across slice_semantic_context, validate_semantic_view_ddl, validate_cortex_yaml, and build_migration_slice
+    ws_multi = tmp_path / "ws_multi"
+    ws_multi.mkdir()
+    (ws_multi / "schema.ddl").write_text(
+        """
+        CREATE TABLE A (id INT PRIMARY KEY, a_secret VARCHAR);
+        CREATE TABLE B (id INT PRIMARY KEY, b_only VARCHAR);
+        """,
+        encoding="utf-8",
+    )
+    with DataGraphStore(tmp_path / "multi.sqlite") as store_m:
+        store_m.sync(ws_multi)
+        s_a = slice_semantic_context(store_m, ["A"], max_tokens=800, fmt="json")
+        col_names_a = [c["name"] for c in s_a["columns"]]
+        assert col_names_a == ["id", "a_secret"]
+
+        bad_sv = "CREATE OR REPLACE SEMANTIC VIEW SV_AB TABLES (a AS A PRIMARY KEY (id)) DIMENSIONS (a.leaked AS a.b_only) METRICS (a.cnt AS COUNT(a.id));"
+        sv_res = validate_semantic_view_ddl(store_m, bad_sv)
+        assert sv_res["valid"] is False
+        assert any(i["code"] == "SV_UNKNOWN_COLUMN" for i in sv_res["issues"])
+
+        bad_yaml = """
+name: ab_model
+tables:
+  - name: A
+    base_table:
+      database: DB
+      schema: PUBLIC
+      table: A
+    primary_key:
+      columns: [id]
+    dimensions:
+      - name: leaked
+        expr: b_only
+        data_type: TEXT
+    measures:
+      - name: cnt
+        expr: id
+        default_aggregation: count
+        data_type: NUMBER
+"""
+        y_res = validate_cortex_yaml(store_m, bad_yaml)
+        assert y_res["valid"] is False
+        assert any(i["code"] == "SV_CORTEX_UNKNOWN_COLUMN" for i in y_res["issues"])
+
+        mig = build_migration_slice(store_m, target_view="SV_A", target_tables=["A"], fmt="json")
+        mig_cols = [c["name"] for c in mig["tables"][0]["columns"]]
+        assert mig_cols == ["id", "a_secret"]
+
+    # 3. Non-neutral CASE ELSE and unfiltered sibling addends are rejected by validate_semantic_view_ddl
+    ws_case = tmp_path / "ws_case"
+    ws_case.mkdir()
+    (ws_case / "orders.ddl").write_text(
+        "CREATE TABLE ANALYTICS.MARTS.ORDERS (order_id INT PRIMARY KEY, order_status VARCHAR, is_deleted BOOLEAN, amount DECIMAL(10,2));",
+        encoding="utf-8",
+    )
+    with DataGraphStore(tmp_path / "case.sqlite") as store_c:
+        store_c.sync(ws_case)
+        for bypass_expr in (
+            "SUM(CASE WHEN o.order_status = 'COMPLETED' THEN o.amount ELSE o.amount END)",
+            "SUM(CASE WHEN o.order_status = 'COMPLETED' THEN o.amount ELSE 0 END + o.amount)",
+            "SUM(CASE WHEN o.order_status = 'COMPLETED' THEN o.amount ELSE 0 END) + SUM(o.amount)",
+        ):
+            sql_b = f"CREATE OR REPLACE SEMANTIC VIEW SV_O TABLES (o AS ANALYTICS.MARTS.ORDERS PRIMARY KEY (order_id)) METRICS (o.m AS {bypass_expr});"
+            res_b = validate_semantic_view_ddl(store_c, sql_b, required_predicates=["order_status = 'COMPLETED'"])
+            assert res_b["valid"] is False
+
+        # Predicate with AND inside IN / BETWEEN or multiple conjuncts works cleanly via AST splitter
+        sql_ok = (
+            "CREATE OR REPLACE SEMANTIC VIEW SV_O TABLES (o AS ANALYTICS.MARTS.ORDERS PRIMARY KEY (order_id)) "
+            "METRICS (o.m AS SUM(CASE WHEN o.order_status = 'COMPLETED' AND o.is_deleted = FALSE THEN o.amount ELSE 0 END));"
+        )
+        res_ok = validate_semantic_view_ddl(
+            store_c,
+            sql_ok,
+            required_predicates=["order_status = 'COMPLETED' AND is_deleted = FALSE"],
+        )
+        assert res_ok["valid"] is True
+
+    # 4. DDL.csv and .ddl in the same directory preserve both files and both tables
+    ws_csv = tmp_path / "ws_csv"
+    ws_csv.mkdir()
+    (ws_csv / "DDL.ddl").write_text("CREATE TABLE FROM_DDL (id INT PRIMARY KEY);", encoding="utf-8")
+    (ws_csv / "DDL.csv").write_text("table_name,DDL\nFROM_CSV,\"CREATE TABLE FROM_CSV (id INT PRIMARY KEY);\"\n", encoding="utf-8")
+    ext = extract_workspace(ws_csv)
+    assert "DDL.ddl" in ext.files and "DDL.csv" in ext.files
+    assert "model:FROM_DDL" in ext.nodes and "model:FROM_CSV" in ext.nodes
+
+    # 5. General grain-to-dimension derivation in parse_semantic_view_sql works for arbitrary column names
+    sv_custom = """
+    -- @domain: billing
+    -- @grain: tenant_uuid, billing_month
+    CREATE OR REPLACE SEMANTIC VIEW SV_CUSTOM_BILLING
+      TABLES (b AS BILLING.FACT_BILLS PRIMARY KEY (bill_id))
+      DIMENSIONS (
+        b.customer_tenant AS b.tenant_uuid,
+        b.month_bucket AS DATE_TRUNC('month', b.billing_month)
+      )
+      METRICS (
+        b.total_billed AS SUM(b.amount)
+      );
+    """
+    v_node, children, _, _ = parse_semantic_view_sql("models/sv_custom.sql", sv_custom)
+    assert v_node is not None
+    m_node = next(c for c in children if c.kind == "measure")
+    assert m_node.grain == "customer_tenant, month_bucket"
+
 
 
 

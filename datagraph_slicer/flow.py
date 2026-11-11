@@ -8,6 +8,7 @@ from typing import Any
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 from .ingestor import AnchorNotFoundError, DataNode, normalize_sql_expr_alias_independent
 from .store import DataGraphStore
@@ -88,6 +89,47 @@ def _resolve_flow_endpoint(
     raise AnchorNotFoundError(token)
 
 
+def _iter_and_conjuncts(node: exp.Expression) -> list[exp.Expression]:
+    """Flatten top-level AND conjuncts of a SQL expression without splitting OR."""
+    if isinstance(node, exp.Paren) and node.this is not None:
+        return _iter_and_conjuncts(node.this)
+    if isinstance(node, exp.And):
+        res: list[exp.Expression] = []
+        if node.this is not None:
+            res.extend(_iter_and_conjuncts(node.this))
+        if node.expression is not None:
+            res.extend(_iter_and_conjuncts(node.expression))
+        return res
+    return [node]
+
+
+def _extract_equi_join_right_pk_matches(on_clause: str, right_qualifiers: set[str]) -> set[str]:
+    """Return right-table column names bound by distinct cross-relation conjunctive equality predicates."""
+    bound_right_cols: set[str] = set()
+    try:
+        on_ast = sqlglot.parse_one(on_clause, read="snowflake")
+    except SqlglotError:
+        return bound_right_cols
+    if on_ast is None:
+        return bound_right_cols
+
+    for conj in _iter_and_conjuncts(on_ast):
+        if not isinstance(conj, exp.EQ):
+            continue
+        lhs, rhs = conj.this, conj.expression
+        if not (isinstance(lhs, exp.Column) and isinstance(rhs, exp.Column)):
+            continue
+        lq, rq = (lhs.table or "").lower(), (rhs.table or "").lower()
+        ln, rn = (lhs.name or "").lower(), (rhs.name or "").lower()
+        if (lq, ln) == (rq, rn):
+            continue
+        if rq in right_qualifiers and lq not in right_qualifiers and rn:
+            bound_right_cols.add(rn)
+        elif lq in right_qualifiers and rq not in right_qualifiers and ln:
+            bound_right_cols.add(ln)
+    return bound_right_cols
+
+
 def _assess_join_fan_out_risk(store: DataGraphStore, join_str: str) -> str:
     """Compare joined table's declared grain/PK against ON columns to classify fan-out risk ('none', 'possible', 'unknown')."""
     m = re.search(
@@ -110,49 +152,12 @@ def _assess_join_fan_out_risk(store: DataGraphStore, join_str: str) -> str:
     if not rows:
         return "unknown"
     grain_str = str(rows[0]["primary_key"] or rows[0]["grain"] or "")
-    if not grain_str:
-        return "unknown"
     grain_cols = {c.strip().lower() for c in grain_str.split(",") if c.strip()}
     if not grain_cols:
         return "unknown"
 
-    # Extract columns bound to the right-hand joined table ONLY in top-level conjunctive equality (exp.EQ) predicates
-    bound_right_cols: set[str] = set()
-    try:
-        on_ast = sqlglot.parse_one(on_clause, read="snowflake")
-        if on_ast is not None:
-            def _collect_conjuncts(node: exp.Expression) -> list[exp.Expression]:
-                if isinstance(node, exp.Paren) and node.this is not None:
-                    return _collect_conjuncts(node.this)
-                if isinstance(node, exp.And):
-                    res: list[exp.Expression] = []
-                    if node.this is not None:
-                        res.extend(_collect_conjuncts(node.this))
-                    if node.expression is not None:
-                        res.extend(_collect_conjuncts(node.expression))
-                    return res
-                return [node]
-
-            for conj in _collect_conjuncts(on_ast):
-                if not isinstance(conj, exp.EQ):
-                    continue
-                lhs, rhs = conj.this, conj.expression
-                if isinstance(lhs, exp.Column) and isinstance(rhs, exp.Column):
-                    lq = (lhs.table or "").lower()
-                    rq = (rhs.table or "").lower()
-                    if rq in right_qualifiers and lq not in right_qualifiers:
-                        bound_right_cols.add((rhs.name or "").lower())
-                    elif lq in right_qualifiers and rq not in right_qualifiers:
-                        bound_right_cols.add((lhs.name or "").lower())
-                    elif not lq and not rq and "." not in on_clause:
-                        bound_right_cols.add((lhs.name or "").lower())
-                        bound_right_cols.add((rhs.name or "").lower())
-    except Exception:
-        bound_right_cols = set()
-
-    if grain_cols.issubset(bound_right_cols):
-        return "none"
-    return "possible"
+    bound_right_cols = _extract_equi_join_right_pk_matches(on_clause, right_qualifiers)
+    return "none" if grain_cols.issubset(bound_right_cols) else "possible"
 
 
 def _collect_lineage_chain(store: DataGraphStore, node: DataNode, metric: str) -> dict[str, Any]:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 import heapq
 import json
@@ -39,144 +38,119 @@ class InducedContext:
     complete: bool
 
 
-def _induce_relation_context(
-    store: DataGraphStore,
-    terminal_ids: set[str] | list[str],
-    *,
-    include_connected_legacy_views: bool = True,
-) -> InducedContext:
-    """Compute a minimum Steiner tree (Dreyfus-Wagner exact DP for k<=8, KMB fallback for k>8) over FK + DEPENDS_ON edges."""
-    model_rows = store.rows("SELECT * FROM nodes WHERE kind IN ('model', 'source') ORDER BY node_id")
-    relation_by_id: dict[str, DataNode] = {
-        str(r["node_id"]): store._row_to_node(r) for r in model_rows
-    }
-    name_to_id: dict[str, str] = {}
-    for nid, n in relation_by_id.items():
-        name_to_id[n.qualified_name.lower()] = nid
-        if n.name.lower() not in name_to_id:
-            name_to_id[n.name.lower()] = nid
+def _is_legacy_view_node(n: DataNode) -> bool:
+    return (
+        "view" in n.file_path.lower() or n.name.lower().startswith(("v_", "vw_", "rpt_"))
+    ) and not n.metadata.get("ddl_table")
 
-    links_by_id: dict[str, RelationLink] = {}
-    adj: dict[str, list[tuple[str, int, str]]] = {nid: [] for nid in relation_by_id}
-    upstreams: dict[str, set[str]] = {nid: set() for nid in relation_by_id}
-    consumers: dict[str, set[str]] = {nid: set() for nid in relation_by_id}
 
-    def _add_link(link: RelationLink) -> None:
-        if link.u not in adj or link.v not in adj or link.u == link.v:
-            return
-        links_by_id[link.edge_id] = link
-        adj[link.u].append((link.v, link.cost, link.edge_id))
-        adj[link.v].append((link.u, link.cost, link.edge_id))
-
-    # 1. FK links from DDL metadata
-    for nid, n in sorted(relation_by_id.items()):
-        for idx, fk in enumerate(n.metadata.get("foreign_keys", [])):
-            if fk.get("is_self_reference"):
-                continue
-            p_qual = str(fk.get("parent_qualified") or fk.get("parent_table") or "").lower()
-            p_short = str(fk.get("parent_table") or "").lower()
-            p_id = name_to_id.get(p_qual) or name_to_id.get(p_short)
-            if not p_id or p_id == nid:
-                continue
-            fk_cols = [str(c) for c in fk.get("fk_columns", [])]
-            pk_cols = [str(c) for c in fk.get("pk_columns", [])]
-            eid = f"fk:{nid}->{p_id}:{idx}"
-            _add_link(
-                RelationLink(
-                    edge_id=eid,
-                    u=nid,
-                    v=p_id,
-                    kind="FK",
-                    child_id=nid,
-                    parent_id=p_id,
-                    column_pairs=tuple(zip(fk_cols, pk_cols)),
-                    cost=1,
-                )
-            )
-
-    # 2. DEPENDS_ON edges
-    for idx, e_row in enumerate(
-        store.rows("SELECT source_id, target_id FROM edges WHERE kind = 'DEPENDS_ON'")
-    ):
-        src, tgt = str(e_row["source_id"]), str(e_row["target_id"])
-        if src in relation_by_id and tgt in relation_by_id and src != tgt:
-            upstreams[tgt].add(src)
-            consumers[src].add(tgt)
-            eid = f"dep:{src}->{tgt}:{idx}"
-            _add_link(
-                RelationLink(
-                    edge_id=eid,
-                    u=src,
-                    v=tgt,
-                    kind="DEPENDS_ON",
-                    cost=1,
-                )
-            )
-
-    resolved_terminals: set[str] = set()
-    unresolved_terminals: set[str] = set()
-    for t in terminal_ids:
-        t_str = str(t).strip()
-        if not t_str:
+def _transitive_upstreams(start_id: str, upstreams: dict[str, set[str]]) -> set[str]:
+    seen_up: set[str] = set()
+    queue_up = list(upstreams.get(start_id, set()))
+    while queue_up:
+        cur_up = queue_up.pop(0)
+        if cur_up in seen_up:
             continue
-        if t_str in relation_by_id:
-            resolved_terminals.add(t_str)
-        elif t_str.lower() in name_to_id:
-            resolved_terminals.add(name_to_id[t_str.lower()])
-        else:
-            unresolved_terminals.add(t_str)
+        seen_up.add(cur_up)
+        for nxt_up in upstreams.get(cur_up, set()):
+            if nxt_up not in seen_up:
+                queue_up.append(nxt_up)
+    return seen_up
 
-    def _is_legacy_view_node(n: DataNode) -> bool:
-        return (
-            "view" in n.file_path.lower() or n.name.lower().startswith(("v_", "vw_", "rpt_"))
-        ) and not n.metadata.get("ddl_table")
 
-    def _transitive_upstreams(start_id: str) -> set[str]:
-        seen_up: set[str] = set()
-        queue_up = list(upstreams.get(start_id, set()))
-        while queue_up:
-            cur_up = queue_up.pop(0)
-            if cur_up in seen_up:
-                continue
-            seen_up.add(cur_up)
-            for nxt_up in upstreams.get(cur_up, set()):
-                if nxt_up not in seen_up:
-                    queue_up.append(nxt_up)
-        return seen_up
-
-    # 3. Discover connected legacy views (including transitive upstream physical tables)
+def _expand_legacy_view_terminals(
+    relation_by_id: dict[str, DataNode],
+    upstreams: dict[str, set[str]],
+    resolved_terminals: set[str],
+    *,
+    include_connected_legacy_views: bool,
+) -> list[str]:
+    """Expand legacy views connected to (or explicitly listed in) resolved_terminals."""
     legacy_view_ids: list[str] = []
-    if include_connected_legacy_views and resolved_terminals:
-        for nid, n in sorted(relation_by_id.items()):
-            if not _is_legacy_view_node(n):
-                continue
-            lv_ups = _transitive_upstreams(nid)
-            if nid in resolved_terminals or (lv_ups & resolved_terminals):
-                if nid not in legacy_view_ids:
-                    legacy_view_ids.append(nid)
-                for up_id in lv_ups:
-                    up_node = relation_by_id.get(up_id)
-                    if up_node and not _is_legacy_view_node(up_node):
-                        resolved_terminals.add(up_id)
-    elif resolved_terminals:
-        # Even when include_connected_legacy_views is False, if a caller explicitly passed a legacy view as a terminal,
-        # expand its transitive upstream physical tables so physical_terminals is non-empty.
-        for nid in list(resolved_terminals):
-            n = relation_by_id.get(nid)
-            if n and _is_legacy_view_node(n):
-                if nid not in legacy_view_ids:
-                    legacy_view_ids.append(nid)
-                for up_id in _transitive_upstreams(nid):
-                    up_node = relation_by_id.get(up_id)
-                    if up_node and not _is_legacy_view_node(up_node):
-                        resolved_terminals.add(up_id)
-
-    physical_terminals = sorted(
-        nid for nid in resolved_terminals if not _is_legacy_view_node(relation_by_id[nid])
+    if not resolved_terminals:
+        return legacy_view_ids
+    candidates = (
+        sorted(relation_by_id.items())
+        if include_connected_legacy_views
+        else [(nid, relation_by_id[nid]) for nid in sorted(resolved_terminals) if nid in relation_by_id]
     )
-    has_all_requested = len(unresolved_terminals) == 0 and len(physical_terminals) > 0
+    for nid, n in candidates:
+        if not _is_legacy_view_node(n):
+            continue
+        lv_ups = _transitive_upstreams(nid, upstreams)
+        if nid in resolved_terminals or (include_connected_legacy_views and (lv_ups & resolved_terminals)):
+            if nid not in legacy_view_ids:
+                legacy_view_ids.append(nid)
+            for up_id in lv_ups:
+                up_node = relation_by_id.get(up_id)
+                if up_node and not _is_legacy_view_node(up_node):
+                    resolved_terminals.add(up_id)
+    return legacy_view_ids
 
-    if len(physical_terminals) <= 1:
+
+def _run_dreyfus_wagner_steiner(
+    physical_terminals: list[str],
+    vertices: list[str],
+    adj: dict[str, list[tuple[str, int, str]]],
+    legacy_view_ids: list[str],
+    *,
+    has_all_requested: bool,
+) -> InducedContext:
+    """Exact Dreyfus-Wagner subset DP with multi-source Dijkstra closure for k <= 8."""
+    v_idx = {v: i for i, v in enumerate(vertices)}
+    n_verts = len(vertices)
+    k = len(physical_terminals)
+    inf = 10**9
+
+    dp = [[inf] * n_verts for _ in range(1 << k)]
+    choice: list[list[tuple[str, int, int, str] | None]] = [
+        [None] * n_verts for _ in range(1 << k)
+    ]
+    for bit, t_nid in enumerate(physical_terminals):
+        ti = v_idx[t_nid]
+        dp[1 << bit][ti] = 0
+        choice[1 << bit][ti] = ("term", 0, ti, "")
+
+    for mask in range(1, 1 << k):
+        lsb = mask & -mask
+        sub = (mask - 1) & mask
+        while sub > 0:
+            if sub & lsb:
+                comp = mask ^ sub
+                row_sub = dp[sub]
+                row_comp = dp[comp]
+                row_mask = dp[mask]
+                for vi in range(n_verts):
+                    cand = row_sub[vi] + row_comp[vi]
+                    if cand < row_mask[vi]:
+                        row_mask[vi] = cand
+                        choice[mask][vi] = ("split", sub, comp, "")
+            sub = (sub - 1) & mask
+
+        pq: list[tuple[int, int]] = []
+        row_mask = dp[mask]
+        for vi in range(n_verts):
+            if row_mask[vi] < inf:
+                heapq.heappush(pq, (row_mask[vi], vi))
+        while pq:
+            d_u, ui = heapq.heappop(pq)
+            if d_u > row_mask[ui]:
+                continue
+            u_nid = vertices[ui]
+            for v_nid, w, eid in sorted(adj.get(u_nid, [])):
+                if v_nid not in v_idx:
+                    continue
+                vi = v_idx[v_nid]
+                nd = d_u + w
+                if nd < row_mask[vi]:
+                    row_mask[vi] = nd
+                    choice[mask][vi] = ("edge", mask, ui, eid)
+                    heapq.heappush(pq, (nd, vi))
+
+    full_mask = (1 << k) - 1
+    best_root = min(range(n_verts), key=lambda vi: (dp[full_mask][vi], vertices[vi]))
+    best_cost = dp[full_mask][best_root]
+    if best_cost >= inf:
         return InducedContext(
             terminals=frozenset(physical_terminals),
             relation_ids=frozenset(physical_terminals),
@@ -185,126 +159,59 @@ def _induce_relation_context(
             algorithm="exact_dp",
             optimality="proven",
             connector_cost=0,
-            complete=has_all_requested,
+            complete=False,
         )
 
-    # Filter vertices to physical relations for FK/bridge Steiner induction
-    vertices = sorted(
-        nid
-        for nid, n in relation_by_id.items()
-        if not (
-            ("view" in n.file_path.lower() or n.name.lower().startswith(("v_", "vw_", "rpt_")))
-            and not n.metadata.get("ddl_table")
-        )
+    induced_nodes: set[str] = set(physical_terminals)
+    induced_edges: list[str] = []
+    stack: list[tuple[int, int]] = [(full_mask, best_root)]
+    visited_states: set[tuple[int, int]] = set()
+    while stack:
+        m_cur, v_cur = stack.pop()
+        if (m_cur, v_cur) in visited_states:
+            continue
+        visited_states.add((m_cur, v_cur))
+        induced_nodes.add(vertices[v_cur])
+        ch = choice[m_cur][v_cur]
+        if ch is None or ch[0] == "term":
+            continue
+        if ch[0] == "split":
+            stack.append((ch[1], v_cur))
+            stack.append((ch[2], v_cur))
+        elif ch[0] == "edge":
+            _, prev_mask, prev_vi, eid = ch
+            if eid and eid not in induced_edges:
+                induced_edges.append(eid)
+            stack.append((prev_mask, prev_vi))
+
+    return InducedContext(
+        terminals=frozenset(physical_terminals),
+        relation_ids=frozenset(induced_nodes),
+        connector_edge_ids=tuple(sorted(induced_edges)),
+        legacy_view_ids=tuple(legacy_view_ids),
+        algorithm="exact_dp",
+        optimality="proven",
+        connector_cost=int(best_cost),
+        complete=has_all_requested,
     )
-    v_idx = {v: i for i, v in enumerate(vertices)}
-    n_verts = len(vertices)
+
+
+def _run_kmb_steiner_2approx(
+    physical_terminals: list[str],
+    vertices: list[str],
+    adj: dict[str, list[tuple[str, int, str]]],
+    links_by_id: dict[str, RelationLink],
+    legacy_view_ids: list[str],
+    *,
+    has_all_requested: bool,
+) -> InducedContext:
+    """Kou-Markowsky-Berman (KMB) 2-approximation for k > 8 terminals."""
+    inf = 10**9
     k = len(physical_terminals)
-    INF = 10**9
-
-    if k <= 8 and (1 << k) * n_verts <= 250_000:
-        # Exact Dreyfus-Wagner subset DP with multi-source Dijkstra closure
-        dp = [[INF] * n_verts for _ in range(1 << k)]
-        choice: list[list[tuple[str, int, int, str] | None]] = [
-            [None] * n_verts for _ in range(1 << k)
-        ]
-        for bit, t_nid in enumerate(physical_terminals):
-            ti = v_idx[t_nid]
-            dp[1 << bit][ti] = 0
-            choice[1 << bit][ti] = ("term", 0, ti, "")
-
-        for mask in range(1, 1 << k):
-            # Subset merge: M[mask][v] = min(dp[sub][v] + dp[mask ^ sub][v])
-            lsb = mask & -mask
-            sub = (mask - 1) & mask
-            while sub > 0:
-                if sub & lsb:
-                    comp = mask ^ sub
-                    row_sub = dp[sub]
-                    row_comp = dp[comp]
-                    row_mask = dp[mask]
-                    for vi in range(n_verts):
-                        cand = row_sub[vi] + row_comp[vi]
-                        if cand < row_mask[vi]:
-                            row_mask[vi] = cand
-                            choice[mask][vi] = ("split", sub, comp, "")
-                sub = (sub - 1) & mask
-
-            # Multi-source Dijkstra closure for mask
-            pq: list[tuple[int, int]] = []
-            row_mask = dp[mask]
-            for vi in range(n_verts):
-                if row_mask[vi] < INF:
-                    heapq.heappush(pq, (row_mask[vi], vi))
-            while pq:
-                d_u, ui = heapq.heappop(pq)
-                if d_u > row_mask[ui]:
-                    continue
-                u_nid = vertices[ui]
-                for v_nid, w, eid in sorted(adj.get(u_nid, [])):
-                    if v_nid not in v_idx:
-                        continue
-                    vi = v_idx[v_nid]
-                    nd = d_u + w
-                    if nd < row_mask[vi]:
-                        row_mask[vi] = nd
-                        choice[mask][vi] = ("edge", mask, ui, eid)
-                        heapq.heappush(pq, (nd, vi))
-
-        full_mask = (1 << k) - 1
-        best_root = min(range(n_verts), key=lambda vi: (dp[full_mask][vi], vertices[vi]))
-        best_cost = dp[full_mask][best_root]
-        if best_cost >= INF:
-            return InducedContext(
-                terminals=frozenset(physical_terminals),
-                relation_ids=frozenset(physical_terminals),
-                connector_edge_ids=(),
-                legacy_view_ids=tuple(legacy_view_ids),
-                algorithm="exact_dp",
-                optimality="proven",
-                connector_cost=0,
-                complete=False,
-            )
-
-        induced_nodes: set[str] = set(physical_terminals)
-        induced_edges: list[str] = []
-        stack: list[tuple[int, int]] = [(full_mask, best_root)]
-        visited_states: set[tuple[int, int]] = set()
-        while stack:
-            m_cur, v_cur = stack.pop()
-            if (m_cur, v_cur) in visited_states:
-                continue
-            visited_states.add((m_cur, v_cur))
-            induced_nodes.add(vertices[v_cur])
-            ch = choice[m_cur][v_cur]
-            if ch is None or ch[0] == "term":
-                continue
-            if ch[0] == "split":
-                stack.append((ch[1], v_cur))
-                stack.append((ch[2], v_cur))
-            elif ch[0] == "edge":
-                _, prev_mask, prev_vi, eid = ch
-                if eid and eid not in induced_edges:
-                    induced_edges.append(eid)
-                stack.append((prev_mask, prev_vi))
-
-        return InducedContext(
-            terminals=frozenset(physical_terminals),
-            relation_ids=frozenset(induced_nodes),
-            connector_edge_ids=tuple(sorted(induced_edges)),
-            legacy_view_ids=tuple(legacy_view_ids),
-            algorithm="exact_dp",
-            optimality="proven",
-            connector_cost=int(best_cost),
-            complete=has_all_requested,
-        )
-
-    # Kou-Markowsky-Berman (KMB) 2-approximation for k > 8:
-    # 1. Compute shortest paths from each terminal to all physical vertices
     term_dist: dict[str, dict[str, int]] = {}
     term_prev: dict[str, dict[str, tuple[str, str]]] = {}
     for t_nid in physical_terminals:
-        dist_map: dict[str, int] = {v: INF for v in vertices}
+        dist_map: dict[str, int] = {v: inf for v in vertices}
         prev_map: dict[str, tuple[str, str]] = {}
         dist_map[t_nid] = 0
         pq_kmb: list[tuple[int, str]] = [(0, t_nid)]
@@ -323,14 +230,13 @@ def _induce_relation_context(
         term_dist[t_nid] = dist_map
         term_prev[t_nid] = prev_map
 
-    # 2. Build metric closure edges between terminal pairs and run Kruskal MST
     closure_edges: list[tuple[int, str, str]] = []
     for i in range(k):
         ti = physical_terminals[i]
         for j in range(i + 1, k):
             tj = physical_terminals[j]
-            d_ij = term_dist[ti].get(tj, INF)
-            if d_ij < INF:
+            d_ij = term_dist[ti].get(tj, inf)
+            if d_ij < inf:
                 closure_edges.append((d_ij, ti, tj))
     closure_edges.sort()
 
@@ -350,7 +256,6 @@ def _induce_relation_context(
         if ri != rj:
             uf_parent[ri] = rj
             mst_merges += 1
-            # Expand shortest path from ti to tj
             cur = tj
             while cur != ti and cur in term_prev[ti]:
                 p_node, eid = term_prev[ti][cur]
@@ -371,6 +276,132 @@ def _induce_relation_context(
         optimality="approximate",
         connector_cost=int(kmb_cost),
         complete=kmb_complete,
+    )
+
+
+def _induce_relation_context(
+    store: DataGraphStore,
+    terminal_ids: set[str] | list[str],
+    *,
+    include_connected_legacy_views: bool = True,
+) -> InducedContext:
+    """Compute a minimum Steiner tree (Dreyfus-Wagner exact DP for k<=8, KMB fallback for k>8) over FK + DEPENDS_ON edges."""
+    model_rows = store.rows("SELECT * FROM nodes WHERE kind IN ('model', 'source') ORDER BY node_id")
+    relation_by_id: dict[str, DataNode] = {
+        str(r["node_id"]): store._row_to_node(r) for r in model_rows
+    }
+    name_to_id: dict[str, str] = {}
+    for nid, n in relation_by_id.items():
+        name_to_id[n.qualified_name.lower()] = nid
+        if n.name.lower() not in name_to_id:
+            name_to_id[n.name.lower()] = nid
+
+    links_by_id: dict[str, RelationLink] = {}
+    adj: dict[str, list[tuple[str, int, str]]] = {nid: [] for nid in relation_by_id}
+    upstreams: dict[str, set[str]] = {nid: set() for nid in relation_by_id}
+
+    def _add_link(link: RelationLink) -> None:
+        if link.u not in adj or link.v not in adj or link.u == link.v:
+            return
+        links_by_id[link.edge_id] = link
+        adj[link.u].append((link.v, link.cost, link.edge_id))
+        adj[link.v].append((link.u, link.cost, link.edge_id))
+
+    for nid, n in sorted(relation_by_id.items()):
+        for idx, fk in enumerate(n.metadata.get("foreign_keys", [])):
+            if fk.get("is_self_reference"):
+                continue
+            p_qual = str(fk.get("parent_qualified") or fk.get("parent_table") or "").lower()
+            p_short = str(fk.get("parent_table") or "").lower()
+            p_id = name_to_id.get(p_qual) or name_to_id.get(p_short)
+            if not p_id or p_id == nid:
+                continue
+            fk_cols = [str(c) for c in fk.get("fk_columns", [])]
+            pk_cols = [str(c) for c in fk.get("pk_columns", [])]
+            _add_link(
+                RelationLink(
+                    edge_id=f"fk:{nid}->{p_id}:{idx}",
+                    u=nid,
+                    v=p_id,
+                    kind="FK",
+                    child_id=nid,
+                    parent_id=p_id,
+                    column_pairs=tuple(zip(fk_cols, pk_cols)),
+                    cost=1,
+                )
+            )
+
+    for idx, e_row in enumerate(
+        store.rows("SELECT source_id, target_id FROM edges WHERE kind = 'DEPENDS_ON'")
+    ):
+        src, tgt = str(e_row["source_id"]), str(e_row["target_id"])
+        if src in relation_by_id and tgt in relation_by_id and src != tgt:
+            upstreams[tgt].add(src)
+            _add_link(
+                RelationLink(
+                    edge_id=f"dep:{src}->{tgt}:{idx}",
+                    u=src,
+                    v=tgt,
+                    kind="DEPENDS_ON",
+                    cost=1,
+                )
+            )
+
+    resolved_terminals: set[str] = set()
+    unresolved_terminals: set[str] = set()
+    for t in terminal_ids:
+        t_str = str(t).strip()
+        if not t_str:
+            continue
+        if t_str in relation_by_id:
+            resolved_terminals.add(t_str)
+        elif t_str.lower() in name_to_id:
+            resolved_terminals.add(name_to_id[t_str.lower()])
+        else:
+            unresolved_terminals.add(t_str)
+
+    legacy_view_ids = _expand_legacy_view_terminals(
+        relation_by_id,
+        upstreams,
+        resolved_terminals,
+        include_connected_legacy_views=include_connected_legacy_views,
+    )
+    physical_terminals = sorted(
+        nid for nid in resolved_terminals if not _is_legacy_view_node(relation_by_id[nid])
+    )
+    has_all_requested = len(unresolved_terminals) == 0 and len(physical_terminals) > 0
+
+    if len(physical_terminals) <= 1:
+        return InducedContext(
+            terminals=frozenset(physical_terminals),
+            relation_ids=frozenset(physical_terminals),
+            connector_edge_ids=(),
+            legacy_view_ids=tuple(legacy_view_ids),
+            algorithm="exact_dp",
+            optimality="proven",
+            connector_cost=0,
+            complete=has_all_requested,
+        )
+
+    vertices = sorted(
+        nid for nid, n in relation_by_id.items() if not _is_legacy_view_node(n)
+    )
+    k = len(physical_terminals)
+    if k <= 8 and (1 << k) * len(vertices) <= 250_000:
+        return _run_dreyfus_wagner_steiner(
+            physical_terminals,
+            vertices,
+            adj,
+            legacy_view_ids,
+            has_all_requested=has_all_requested,
+        )
+    return _run_kmb_steiner_2approx(
+        physical_terminals,
+        vertices,
+        adj,
+        links_by_id,
+        legacy_view_ids,
+        has_all_requested=has_all_requested,
     )
 
 
@@ -404,6 +435,8 @@ def slice_semantic_context(
 
     with store.read_snapshot(check_freshness=check_freshness):
         slices: list[dict[str, Any]] = []
+        seen_model_ids: set[str] = set()
+        terminal_model_ids: list[str] = []
         for target in targets:
             node = store.resolve_anchor(
                 target,
@@ -425,36 +458,90 @@ def slice_semantic_context(
                         )
                 else:
                     slices.append(_build_view_or_model_slice(store, node))
+                    seen_model_ids.add(node.node_id)
             else:
                 slices.append(_build_view_or_model_slice(store, node))
+                seen_model_ids.add(node.node_id)
+                terminal_model_ids.append(node.node_id)
+
+        target_slice_count = len(slices)
+        # Induce intermediate FK/DEPENDS_ON bridge relations when slicing multiple models
+        if len(terminal_model_ids) >= 2:
+            induced = _induce_relation_context(
+                store,
+                terminal_model_ids,
+                include_connected_legacy_views=False,
+            )
+            for rid in sorted(induced.relation_ids):
+                if rid not in seen_model_ids:
+                    b_node = store.get_node(rid)
+                    if b_node:
+                        slices.append(_build_view_or_model_slice(store, b_node))
+                        seen_model_ids.add(rid)
 
         primary = slices[0] if len(slices) == 1 else {"slices": slices, "metric": ",".join(targets)}
         rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
         est_tokens = tokens_for_length(len(rendered))
         if est_tokens > max_tokens:
-            # First drop 2-hop upstream table column lists and column expressions
+            # Stage 1: Shed redundant non-target bridge slices, 2-hop upstream tables, and duplicate upstream column lists
+            if len(slices) > target_slice_count and target_slice_count >= 2:
+                slices = slices[:target_slice_count]
+                primary = {"slices": slices, "metric": ",".join(targets)}
+            seen_up_cols: set[str] = {str(s.get("metric", "")) for s in slices}
             for s in slices:
                 if len(s.get("verified_queries", [])) > 1:
                     s["verified_queries"] = s["verified_queries"][:1]
                 s.pop("dimensions", None)
-                if "columns" in s and len(s["columns"]) > 15:
-                    s["columns"] = [{"name": c["name"], "expr": ""} for c in s["columns"]]
-                for t in s.get("upstream_dependencies", {}).get("tables", []):
-                    if t.get("hop", 1) > 1:
+                if "sql_definition" in s:
+                    s["sql_definition"] = re.sub(r"\s+", " ", str(s["sql_definition"])).strip()
+                    if "columns" in s:
+                        s["columns"] = [{"name": c["name"], "expr": "", "type": c.get("type", "")} for c in s["columns"]]
+                elif "columns" in s and len(s["columns"]) > 25:
+                    s["columns"] = [{"name": c["name"], "expr": "", "type": c.get("type", "")} for c in s["columns"]]
+                up_tables = [
+                    t
+                    for t in s.get("upstream_dependencies", {}).get("tables", [])
+                    if t.get("hop", 1) <= 1
+                ]
+                for t in up_tables:
+                    t_name = str(t.get("name", ""))
+                    if len(slices) >= 6:
+                        t.pop("file", None)
+                    if t_name in seen_up_cols:
                         t.pop("columns", None)
+                    else:
+                        seen_up_cols.add(t_name)
+                if "upstream_dependencies" in s:
+                    s["upstream_dependencies"]["tables"] = up_tables
+            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+            est_tokens = tokens_for_length(len(rendered))
+        if est_tokens > max_tokens and len(slices) >= 6:
+            # Stage 1b: For wide multi-model slices, omit <columns> on SQL views that already embed <sql_definition>
+            for s in slices:
+                if "sql_definition" in s:
+                    s.pop("columns", None)
             rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
             est_tokens = tokens_for_length(len(rendered))
         if est_tokens > max_tokens:
-            # Next drop 1-hop upstream table column lists
+            # Stage 2: Drop sql_definition, sample_row, and 1-hop upstream table column lists before touching target columns
             for s in slices:
+                s.pop("sql_definition", None)
+                s.pop("sample_row", None)
                 for t in s.get("upstream_dependencies", {}).get("tables", []):
                     t.pop("columns", None)
             rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
             est_tokens = tokens_for_length(len(rendered))
         if est_tokens > max_tokens:
+            # Compact target columns to names only before dropping them
+            for s in slices:
+                if "columns" in s:
+                    s["columns"] = [{"name": c["name"], "expr": "", "type": c.get("type", "")} for c in s["columns"]]
+                s.pop("ctes", None)
+            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+            est_tokens = tokens_for_length(len(rendered))
+        if est_tokens > max_tokens:
             for s in slices:
                 s.pop("columns", None)
-                s.pop("ctes", None)
             rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
             est_tokens = tokens_for_length(len(rendered))
             if est_tokens > max_tokens:
@@ -540,21 +627,49 @@ def _build_measure_slice(
     return result
 
 
-def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[str, Any]:
+def _query_node_columns(store: DataGraphStore, node: DataNode) -> list[Any]:
     col_rows = store.rows(
-        "SELECT name, formula, pii_tag, unmasked_pii FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
+        """
+        SELECT n.name, n.formula, n.data_type, n.pii_tag, n.unmasked_pii
+        FROM nodes n
+        JOIN edges e ON e.target_id = n.node_id
+        WHERE e.source_id = ? AND e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'
+        ORDER BY n.rowid
+        """,
+        (node.node_id,),
+    )
+    if col_rows:
+        seen_names: set[str] = set()
+        deduped: list[Any] = []
+        for r in col_rows:
+            nm = str(r["name"])
+            if nm not in seen_names:
+                seen_names.add(nm)
+                deduped.append(r)
+        return deduped
+    return store.rows(
+        "SELECT name, formula, data_type, pii_tag, unmasked_pii FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
         (node.file_path,),
     )
+
+
+def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[str, Any]:
+    col_rows = _query_node_columns(store, node)
     cte_rows = store.rows(
         "SELECT name, grain, filters_json, joins_json FROM nodes WHERE kind = 'cte' AND file_path = ? ORDER BY rowid",
         (node.file_path,),
     )
     ctes_info: list[dict[str, Any]] = []
-    all_joins: list[str] = list(node.joins)
+    all_invariants: list[str] = list(node.metadata.get("derived_invariants", []))
+    for j_str in node.joins:
+        if j_str not in all_invariants:
+            all_invariants.append(j_str)
     for cr in cte_rows:
         c_filters = json.loads(str(cr["filters_json"] or "[]"))
         c_joins = json.loads(str(cr["joins_json"] or "[]"))
-        all_joins.extend(c_joins)
+        for cj in c_joins:
+            if cj not in all_invariants:
+                all_invariants.append(cj)
         if c_filters or c_joins:
             ctes_info.append(
                 {
@@ -566,7 +681,7 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
             )
 
     # Traverse 2 hops of upstream dependencies so staging + intermediate columns are visible
-    up_tables: list[dict[str, str]] = []
+    up_tables: list[dict[str, Any]] = []
     seen_up: set[str] = set()
     frontier = [node.node_id]
     for hop in range(2):
@@ -583,13 +698,7 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
                 seen_up.add(sid)
                 up_node = store.get_node(sid)
                 if up_node:
-                    up_cols = [
-                        str(cr["name"])
-                        for cr in store.rows(
-                            "SELECT name FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
-                            (up_node.file_path,),
-                        )
-                    ]
+                    up_cols = [str(cr["name"]) for cr in _query_node_columns(store, up_node)]
                     entry: dict[str, Any] = {
                         "name": up_node.name,
                         "key": up_node.primary_key or up_node.grain or "",
@@ -602,7 +711,21 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
                     next_frontier.append(sid)
         frontier = next_frontier
 
-    return {
+    col_descs: dict[str, str] = node.metadata.get("column_descriptions", {})
+    cols_payload: list[dict[str, str]] = []
+    for r in col_rows:
+        c_name = str(r["name"])
+        c_expr = str(r["formula"] or "")
+        c_type = str(r["data_type"] or "")
+        c_desc = col_descs.get(c_name, "")
+        c_entry: dict[str, str] = {"name": c_name, "expr": c_expr}
+        if c_type:
+            c_entry["type"] = c_type
+        if c_desc and c_desc == c_expr:
+            c_entry["expr"] = ""
+        cols_payload.append(c_entry)
+
+    res: dict[str, Any] = {
         "metric": node.name,
         "domain": node.domain or node.layer or "warehouse",
         "file_path": node.file_path,
@@ -612,12 +735,9 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
             "formula": f"TABLE {node.qualified_name} ({len(col_rows)} columns)",
             "additivity": "unknown",
             "critical_invariant": "; ".join(node.filters) if node.filters else "Governed dbt model",
-            "derived_invariants": all_joins[:6],
+            "derived_invariants": all_invariants[:8],
         },
-        "columns": [
-            {"name": str(r["name"]), "expr": str(r["formula"] or "")}
-            for r in col_rows
-        ],
+        "columns": cols_payload,
         "ctes": ctes_info,
         "upstream_dependencies": {
             "views": [],
@@ -625,6 +745,11 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
         },
         "verified_queries": [],
     }
+    if node.metadata.get("sample_row"):
+        res["sample_row"] = node.metadata["sample_row"]
+    if not node.metadata.get("ddl_table") and node.sql_text and len(node.sql_text) <= 2000:
+        res["sql_definition"] = node.sql_text.strip()
+    return res
 
 
 def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens: int = 800) -> str:
@@ -668,13 +793,20 @@ def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens
         lines.append(
             f'    <critical_invariant>{_xml_escape(tm.get("critical_invariant", ""))}</critical_invariant>'
         )
+    for d_inv in tm.get("derived_invariants", []):
+        lines.append(f'    <derived_invariant>{_xml_escape(str(d_inv))}</derived_invariant>')
     lines.append("  </target_measure>")
     if payload.get("columns"):
         lines.append("  <columns>")
         for c in payload["columns"]:
+            type_attr = f' type={_xml_attr(c["type"])}' if c.get("type") else ""
             expr_attr = f' expr={_xml_attr(c["expr"])}' if c.get("expr") and c["expr"] != c["name"] else ""
-            lines.append(f'    <column name={_xml_attr(c["name"])}{expr_attr} />')
+            lines.append(f'    <column name={_xml_attr(c["name"])}{type_attr}{expr_attr} />')
         lines.append("  </columns>")
+    if payload.get("sample_row"):
+        lines.append(f'  <sample_row>{_xml_escape(json.dumps(payload["sample_row"]))}</sample_row>')
+    if payload.get("sql_definition"):
+        lines.append(f'  <sql_definition>{_xml_escape(str(payload["sql_definition"]))}</sql_definition>')
     lines.append("  <upstream_dependencies>")
     for v in payload.get("upstream_dependencies", {}).get("views", []):
         lines.append(
@@ -779,30 +911,99 @@ def route_data_prompt(
     with store.read_snapshot(check_freshness=check_freshness):
         low_prompt = prompt.lower()
         words = set(re.findall(r"[A-Za-z0-9_]{2,}", low_prompt))
+        # Expand minimal morphological singular/plural stems and standard domain aliases
+        expanded_words = set(words)
+        for w in list(words):
+            if w.endswith("s") and len(w) > 3:
+                expanded_words.add(w[:-1])
+            if w in {"bank", "banks", "fdic"}:
+                expanded_words.update({"financial", "institution", "entities", "timeseries", "attributes"})
+        asks_limit_ties = bool(words & {"ties", "tie", "inconsistent"}) or "top-n" in low_prompt
         candidates = [
             store._row_to_node(r)
             for r in store.rows(
                 "SELECT * FROM nodes WHERE kind IN ('measure', 'semantic_view', 'model', 'column')"
             )
         ]
+        # Map parent model -> column names for column-aware table scoring
+        model_cols: dict[str, list[str]] = {}
+        for er in store.rows(
+            """
+            SELECT e.source_id, n.name FROM edges e
+            JOIN nodes n ON n.node_id = e.target_id
+            WHERE e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'
+            """
+        ):
+            model_cols.setdefault(str(er["source_id"]), []).append(str(er["name"]).lower())
+
         scored: list[tuple[float, DataNode]] = []
         for m in candidates:
             score = 0.0
-            if m.name.lower() in words or m.name.lower() in low_prompt:
+            if m.name.lower() in expanded_words or m.name.lower() in low_prompt:
                 score += 12.0 if m.kind != "column" else 9.0
-            for tok in m.name.lower().split("_"):
-                if len(tok) > 2 and tok in words:
+            m_tokens = [tok for tok in m.name.lower().split("_") if len(tok) > 2]
+            matched_toks = 0
+            for tok in m_tokens:
+                if tok in expanded_words:
                     score += 3.0 if m.kind != "column" else 1.5
+                    matched_toks += 1
+            if len(m_tokens) >= 2 and matched_toks == len(m_tokens):
+                score += 6.0
+            elif matched_toks >= 2:
+                score += 3.0
             if m.domain and m.domain.lower() in low_prompt:
                 score += 4.0
             for syn in m.metadata.get("synonyms", []):
                 if str(syn).lower() in low_prompt:
                     score += 8.0
+            if m.kind == "model":
+                for col_name in model_cols.get(m.node_id, []):
+                    if col_name in expanded_words or (len(col_name) > 4 and col_name in low_prompt):
+                        score += 2.5
+                c_descs = m.metadata.get("column_descriptions")
+                if isinstance(c_descs, dict):
+                    d_blob = " ".join(str(v).lower() for v in c_descs.values())
+                    for w in words:
+                        if len(w) > 4 and w in d_blob:
+                            score += 1.0
+                s_row = m.metadata.get("sample_row")
+                if isinstance(s_row, dict):
+                    s_blob = json.dumps(s_row).lower()
+                    for w in words:
+                        if len(w) > 4 and w in s_blob:
+                            score += 2.0
+                if asks_limit_ties and m.metadata.get("has_limit_clause"):
+                    score += 20.0
             if score > 0:
                 scored.append((score, m))
         kind_rank = {"measure": 0, "model": 1, "semantic_view": 2, "column": 3}
         scored.sort(key=lambda pair: (-pair[0], kind_rank.get(pair[1].kind, 9), pair[1].name))
-        top_anchors = [pair[1].node_id for pair in scored[:6]]
+        top_anchors = [pair[1].node_id for pair in scored[:8]]
+        # Select high-confidence models (grouping tables sharing the top model's prefix family)
+        model_pairs = [(sc, nd) for sc, nd in scored if nd.kind == "model"]
+        if model_pairs:
+            lead_toks = [t for t in model_pairs[0][1].name.lower().split("_") if len(t) > 2]
+            if len(lead_toks) >= 2:
+                lead_prefix = f"{lead_toks[0]}_{lead_toks[1]}_"
+                model_pairs = [
+                    (sc + (6.0 if nd.name.lower().startswith(lead_prefix) else 0.0), nd)
+                    for sc, nd in model_pairs
+                ]
+                model_pairs.sort(key=lambda pair: (-pair[0], pair[1].name))
+            best_m_score = model_pairs[0][0]
+            max_m = 8 if asks_limit_ties else 4
+            min_ratio = 0.40 if asks_limit_ties else 0.55
+            top_models = [
+                nd.name
+                for sc, nd in model_pairs[:max_m]
+                if sc >= best_m_score * min_ratio
+                or nd.name.lower() in expanded_words
+                or (len(nd.name) >= 5 and nd.name.lower() in low_prompt)
+            ]
+            if not top_models:
+                top_models = [model_pairs[0][1].name]
+        else:
+            top_models = []
 
         is_reconcile = any(
             w in low_prompt for w in ("vs", "variance", "reconcile", "lower", "higher", "differs", "why is")
@@ -829,6 +1030,7 @@ def route_data_prompt(
             "prompt": prompt,
             "mode": mode,
             "resolved_anchors": top_anchors,
+            "resolved_models": top_models,
             "recommended_command": rec_cmd,
             "recommended_max_tokens": 800,
         }

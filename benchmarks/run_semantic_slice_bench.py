@@ -179,7 +179,7 @@ def _call_model_sql(prompt: str, model: str) -> tuple[str, int, int, float]:
                 continue
             try:
                 ev = json.loads(line)
-            except Exception:
+            except json.JSONDecodeError:
                 continue
             if ev.get("type") == "item.completed" and ev.get("item", {}).get("type") == "agent_message":
                 text = str(ev["item"].get("text", ""))

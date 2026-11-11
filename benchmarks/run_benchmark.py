@@ -360,8 +360,8 @@ def _precompute_slicer_context_for_prompt(ws: Path, prompt: str, env: dict[str, 
             try:
                 sl = slice_semantic_context(store, [f"table:{mt}"], max_tokens=1200, fmt="xml")
                 sections.append(sl["rendered"])
-            except Exception:
-                pass
+            except (KeyError, ValueError, RuntimeError):
+                continue
         sections.append("</datagraph_slicer_context>")
         return "\n".join(sections)
 
@@ -457,7 +457,7 @@ def run_agent_on_workspace(
                 continue
             try:
                 ev = json.loads(line)
-            except Exception:
+            except json.JSONDecodeError:
                 continue
             if ev.get("type") == "item.completed" and ev.get("item", {}).get("type") == "command_execution":
                 turns += 1

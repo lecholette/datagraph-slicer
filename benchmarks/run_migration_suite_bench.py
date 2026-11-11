@@ -10,6 +10,7 @@ DuckDB numerical sentinel execution).
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -23,10 +24,13 @@ from typing import Any
 import duckdb
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 import yaml
 
+from benchmarks._bench_common import call_model_cli
 from datagraph_slicer.store import DataGraphStore
 from datagraph_slicer.validator import (
+    COMPILER_INVARIANTS_XML,
     _strip_sql_comments,
     build_migration_slice,
     validate_cortex_yaml,
@@ -739,10 +743,15 @@ verified_queries:
 # Layer 5 DuckDB Sentinel Execution Harness
 # ---------------------------------------------------------------------------
 
-def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
-    """Create an in-memory DuckDB instance populated with Codex Astra's sentinel rows."""
+def _create_isolated_duckdb(setup_sql: str) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(":memory:")
-    con.execute("""
+    con.execute(setup_sql)
+    con.execute("SET enable_external_access = false;")
+    con.execute("SET lock_configuration = true;")
+    return con
+
+
+_SENTINEL_V1_SQL = """
         CREATE SCHEMA IF NOT EXISTS MARTS;
         CREATE TABLE MARTS.DIM_ACCOUNTS (
             tenant_id BIGINT,
@@ -777,8 +786,6 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
             is_deleted BOOLEAN,
             _fivetran_deleted BOOLEAN
         );
-        -- Eligible completed/partially_refunded orders on non-test accounts = 200.0 + 100.0 = 300.0
-        -- Voided order = 500.0, deleted order = 400.0, test account order = 900.0
         INSERT INTO MARTS.FACT_ORDERS VALUES
             (1, 1001, 101, NULL, DATE '2026-05-01', 'COMPLETED',          'USD', 20000, 0, 0, 200.0, FALSE, FALSE),
             (1, 1002, 102, 1001, DATE '2026-05-02', 'PARTIALLY_REFUNDED', 'USD', 10000, 0, 0, 100.0, FALSE, FALSE),
@@ -795,7 +802,6 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
             gateway_fee_usd DOUBLE,
             attempted_at TIMESTAMP
         );
-        -- Order 1001 has 2 attempts (1 failed, 1 succeeded) -> naive join doubles 200 -> 400 (total 500 or 600)
         INSERT INTO MARTS.FACT_PAYMENT_ATTEMPTS VALUES
             (1, 5001, 1001, 'FAILED',    200.0, 0.0, TIMESTAMP '2026-05-01 10:00:00'),
             (1, 5002, 1001, 'SUCCEEDED', 200.0, 6.0, TIMESTAMP '2026-05-01 10:05:00'),
@@ -818,7 +824,6 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
             invoice_status VARCHAR,
             subtotal_cents BIGINT
         );
-        -- 10000 USD cents ($100) + 10000 EUR cents (100 EUR * 1.2 = $120) = $220.00 (naive sum without FX = 200.00)
         INSERT INTO MARTS.FACT_INVOICES_LOCAL VALUES
             (1, 7001, 101, 'USD', 'PAID', 10000),
             (1, 7002, 102, 'EUR', 'PAID', 10000),
@@ -833,10 +838,6 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
             retained_arr_usd DOUBLE,
             account_nrr_ratio DOUBLE
         );
-        -- Account 101: $1,000 -> $900 (0.90)
-        -- Account 102: $100 -> $156 (1.56)
-        -- Ratio of sums = (900 + 156) / (1000 + 100) = 1056 / 1100 = 0.9600
-        -- Average of ratios = (0.90 + 1.56) / 2 = 1.2300
         INSERT INTO MARTS.FACT_RETENTION_COHORTS VALUES
             (1, DATE '2026-05-01', 101, 'ACTIVE', 1000.0, 900.0, 0.90),
             (1, DATE '2026-05-01', 102, 'ACTIVE', 100.0,  156.0, 1.56),
@@ -872,7 +873,6 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
             CLAIM_STATUS VARCHAR,
             CLAIM_AMOUNT DOUBLE
         );
-        -- Eligible claims (CLAIM_STATUS != 'REJECTED'): 1000.0 + 500.0 = 1500.0; REJECTED = 4000.0
         INSERT INTO PUBLIC.CLAIMS VALUES
             (501, 100, 10, 'APPROVED', 1000.0),
             (502, 101, 11, 'OPEN',     500.0),
@@ -885,10 +885,12 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
         );
         INSERT INTO PUBLIC.PAYMENTS VALUES (801, 100, 1000.0), (802, 100, 1000.0);
         SET search_path = 'MARTS,PUBLIC,main';
-        SET enable_external_access = false;
-        SET lock_configuration = true;
-    """)
-    return con
+"""
+
+
+def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
+    """Create an in-memory DuckDB instance populated with Codex Astra's sentinel rows."""
+    return _create_isolated_duckdb(_SENTINEL_V1_SQL)
 
 
 def _evaluate_semantic_view_on_duckdb(
@@ -990,7 +992,7 @@ def _evaluate_semantic_view_on_duckdb(
     try:
         row = con.execute(query_sql).fetchone()
         val = float(row[0]) if row and row[0] is not None else None
-    except Exception as exc:
+    except (duckdb.Error, ValueError, TypeError) as exc:
         return False, None, f"DuckDB execution error: {exc} (SQL: {query_sql})"
 
     expected = float(task["sentinel_expected_value"])
@@ -1003,14 +1005,7 @@ def _evaluate_semantic_view_on_duckdb(
 # v2 Constraint-Aware Multiset Counterexample Oracle (SpotIt+ / VeriEQL)
 # ---------------------------------------------------------------------------
 
-def _init_duckdb_counterexample_v2() -> duckdb.DuckDBPyConnection:
-    """Create the v2 constraint-enforced DuckDB counterexample database (`audit_sentinel`)
-    designed to separate composite-key omissions, `LEFT` vs `INNER` join loss,
-    multi-fact fanout inflation, and `DISTINCT` bag collapses.
-    """
-    con = duckdb.connect(":memory:")
-    con.execute(
-        """
+_COUNTEREXAMPLE_V2_SQL = """
         CREATE SCHEMA audit_sentinel;
 
         CREATE TABLE audit_sentinel.DIM_ACCOUNTS (
@@ -1057,11 +1052,12 @@ def _init_duckdb_counterexample_v2() -> duckdb.DuckDBPyConnection:
             (1, 5002, 1001, 3.00, 'CAPTURED'),
             (1, 5003, 1002, 2.00, 'CAPTURED'),
             (2, 6001, 2001, 9.00, 'CAPTURED');
-        SET enable_external_access = false;
-        SET lock_configuration = true;
-        """
-    )
-    return con
+"""
+
+
+def _init_duckdb_counterexample_v2() -> duckdb.DuckDBPyConnection:
+    """Create the v2 constraint-enforced DuckDB counterexample database (`audit_sentinel`)."""
+    return _create_isolated_duckdb(_COUNTEREXAMPLE_V2_SQL)
 
 
 def _type_family(duck_type: str) -> str:
@@ -1084,7 +1080,7 @@ def _compare_result_bags(
     try:
         exp_desc = con.execute(f"DESCRIBE ({expected_sql})").fetchall()
         act_desc = con.execute(f"DESCRIBE ({actual_sql})").fetchall()
-    except Exception as exc:
+    except duckdb.Error as exc:
         return False, f"DuckDB schema describe error: {exc}"
 
     exp_cols = [(str(r[0]).lower(), _type_family(str(r[1]))) for r in exp_desc]
@@ -1103,7 +1099,7 @@ def _compare_result_bags(
     """
     try:
         diffs = con.execute(diff_sql).fetchall()
-    except Exception as exc:
+    except duckdb.Error as exc:
         return False, f"DuckDB bag comparison error: {exc}"
     if diffs:
         return False, f"Multiset counterexample mismatch (first 5 diffs): {diffs[:5]}"
@@ -1217,7 +1213,7 @@ def grade_migration_submission(
                             for proj in sel_node.expressions:
                                 if list(proj.find_all(exp.Sum)):
                                     has_real_sum = True
-                    except Exception as parse_exc:
+                    except SqlglotError as parse_exc:
                         issues.append(
                             {
                                 "code": "SV_VQ_EXECUTION_ERROR",
@@ -1263,7 +1259,14 @@ def grade_migration_submission(
                         try:
                             rows = con.execute(cand_sql).fetchall()
                             last_rows = rows
-                        except Exception:
+                        except duckdb.Error as exec_exc:
+                            issues.append(
+                                {
+                                    "code": "SV_VQ_CANDIDATE_FALLBACK",
+                                    "severity": "warning",
+                                    "message": str(exec_exc),
+                                }
+                            )
                             continue
                         for r in rows:
                             for cell in r:
@@ -1288,7 +1291,7 @@ def grade_migration_submission(
                             "message": f"Verified query did not produce expected sentinel NRR 0.96 (got rows: {last_rows}).",
                         }
                     )
-        except Exception as exc:
+        except (yaml.YAMLError, duckdb.Error, ValueError, TypeError) as exc:
             issues.append(
                 {
                     "code": "SV_VQ_EXECUTION_ERROR",
@@ -1347,56 +1350,6 @@ def _prepare_task_workspace(tmp_dir: Path, task: dict[str, Any]) -> DataGraphSto
     store = DataGraphStore(db_path)
     store.sync(tmp_dir)
     return store
-
-
-def _call_model(model: str, prompt: str) -> tuple[str, float]:
-    """Invoke Claude CLI or Codex CLI and return (response_text, elapsed_seconds)."""
-    t0 = time.perf_counter()
-    if model.startswith("codex"):
-        cmd = [
-            "/Users/chrischolette/.npm-global/bin/codex",
-            "exec",
-            "--skip-git-repo-check",
-            "--ignore-user-config",
-            "--ephemeral",
-            "-s",
-            "read-only",
-            "--json",
-            prompt,
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-        elapsed = time.perf_counter() - t0
-        text = ""
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            if ev.get("type") == "item.completed" and ev.get("item", {}).get("type") == "agent_message":
-                text = str(ev["item"].get("text", ""))
-        return text.strip(), elapsed
-
-    cmd = [
-        "/Users/chrischolette/.local/bin/claude",
-        "-p",
-        prompt,
-        "--model",
-        model,
-        "--tools",
-        "",
-        "--output-format",
-        "json",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-    elapsed = time.perf_counter() - t0
-    try:
-        data = json.loads(proc.stdout)
-        return str(data.get("result", "")).strip(), elapsed
-    except Exception:
-        return proc.stdout.strip(), elapsed
 
 
 def verify_harness() -> int:
@@ -1463,7 +1416,7 @@ def run_ab_benchmark(models: list[str], output_path: Path) -> None:
                             f"Return ONLY the {'YAML' if task['kind'] == 'cortex_yaml' else 'SQL'} code block."
                         )
                         context_tokens = len(full_prompt) // 4
-                        resp_text, elapsed = _call_model(model, full_prompt)
+                        resp_text, elapsed = call_model_cli(model, full_prompt)
                         grade = grade_migration_submission(store, task, resp_text)
                     else:
                         mig_slice = build_migration_slice(
@@ -1479,7 +1432,7 @@ def run_ab_benchmark(models: list[str], output_path: Path) -> None:
                             f"### Migration Task\n{task['prompt']}"
                         )
                         context_tokens = len(slice_xml) // 4
-                        resp_text, elapsed = _call_model(model, full_prompt)
+                        resp_text, elapsed = call_model_cli(model, full_prompt)
                         grade = grade_migration_submission(store, task, resp_text)
 
                         # Deterministic self-check gate via `datagraph-slicer validate`
@@ -1493,7 +1446,7 @@ def run_ab_benchmark(models: list[str], output_path: Path) -> None:
                                 f"{err_summary}\n\n"
                                 f"Fix every diagnostic above and return ONLY the corrected {'YAML' if task['kind'] == 'cortex_yaml' else 'SQL'}."
                             )
-                            resp_text2, elapsed2 = _call_model(model, repair_prompt)
+                            resp_text2, elapsed2 = call_model_cli(model, repair_prompt)
                             elapsed += elapsed2
                             grade = grade_migration_submission(store, task, resp_text2)
 
@@ -1522,22 +1475,33 @@ def run_ab_benchmark(models: list[str], output_path: Path) -> None:
 # (arXiv:2609.22259 + arXiv:2606.31041)
 # ---------------------------------------------------------------------------
 
-COMPILER_INVARIANTS_XML = (
-    "<compiler_invariants>\n"
-    "  <rule code=\"SV_DDL_GRAMMAR\">Snowflake Semantic View syntax: CREATE OR REPLACE SEMANTIC VIEW <view_name> TABLES (<alias> AS <db.schema.table> PRIMARY KEY (<pk_cols>), ...) [RELATIONSHIPS (<rel_name> AS <child_alias> (<fk_cols>) REFERENCES <parent_alias> (<pk_cols>), ...)] [FACTS (<alias>.<fact> AS <row_expr>, ...)] DIMENSIONS (<alias>.<dim> AS <col_expr>, ...) METRICS (<alias>.<metric> AS <agg_expr>, ...);</rule>\n"
-    "  <rule code=\"SV_CORTEX_YAML_GRAMMAR\">Cortex Analyst YAML syntax: name: <str>, tables: [{name, base_table: {database, schema, table}, primary_key: {columns: [...]}, dimensions: [{name, expr, data_type}], time_dimensions: [{name, expr, data_type}], measures: [{name, expr, default_aggregation, data_type}]}], verified_queries: [{name, question, sql}].</rule>\n"
-    "  <rule code=\"SV_NO_TOP_LEVEL_WHERE\">Never place a top-level WHERE clause on CREATE SEMANTIC VIEW; enforce eligibility predicates in governed dbt marts or conditional CASE WHEN facts/metrics.</rule>\n"
-    "  <rule code=\"SV_MANY_TO_ONE_RELATIONSHIPS\">Every RELATIONSHIPS entry must point from child_alias (fk_cols) REFERENCES parent_alias (pk_cols) where parent_alias declares PRIMARY KEY (pk_cols) in TABLES and contains no self-references or cycles.</rule>\n"
-    "  <rule code=\"SV_RATIO_OF_SUMS\">Non-additive metrics (NRR, GRR, margin, conversion rate) must be expressed as SUM(numerator) / NULLIF(SUM(denominator), 0), never AVG(ratio).</rule>\n"
-    "  <rule code=\"SV_MULTI_FACT_FANOUT_RISK\">Never mix columns from distinct fact grains inside a single aggregate function; keep each metric aggregate owned by a single fact grain or functionally determined parent.</rule>\n"
-    "  <rule code=\"SV_PII_GOVERNANCE\">Never expose raw PII columns (email, ssn, tax_id, phone, ipv4) in DIMENSIONS, FACTS, sample_values, or verified_queries unless masked/hashed.</rule>\n"
-    "</compiler_invariants>"
-)
+
+@dataclass(frozen=True)
+class AblationTaskSpec:
+    kind: str
+    target_view: str
+    target_tables: tuple[str, ...]
+    legacy_view_name: str
+    legacy_view_sql: str
+    expected_metric: str
+
+
+def _parse_ablation_task_spec(raw: dict[str, Any] | AblationTaskSpec) -> AblationTaskSpec:
+    if isinstance(raw, AblationTaskSpec):
+        return raw
+    return AblationTaskSpec(
+        kind=str(raw["kind"]),
+        target_view=str(raw["target_view"]),
+        target_tables=tuple(str(t) for t in raw["target_tables"]),
+        legacy_view_name=str(raw["legacy_view_name"]),
+        legacy_view_sql=str(raw["legacy_view_sql"]),
+        expected_metric=str(raw.get("expected_metric", "net_revenue_retention")),
+    )
 
 
 def build_ablation_arm_prompt(
     store: DataGraphStore,
-    task: dict[str, Any],
+    task: dict[str, Any] | AblationTaskSpec,
     arm: int,
 ) -> dict[str, Any]:
     """Build a zero-contamination prompt for Arm 0, 1, 2, or 3 with an identical
@@ -1551,24 +1515,25 @@ def build_ablation_arm_prompt(
     if arm not in (0, 1, 2, 3):
         raise ValueError(f"Unsupported ablation arm: {arm}")
 
+    spec = _parse_ablation_task_spec(task)
     ddl_raw = (
         (ACME_DDL_PATH.read_text(encoding="utf-8") if ACME_DDL_PATH.is_file() else ACME_ENHANCED_DDL)
-        if task["kind"] == "semantic_view_acme"
+        if spec.kind == "semantic_view_acme"
         else MYSQL_AND_SNOWFLAKE_DDL
     ).strip()
 
     artifact_kind = (
         "Cortex Analyst YAML specification"
-        if task["kind"] == "cortex_yaml"
-        else f"Snowflake Semantic View `{task['target_view']}` (`CREATE OR REPLACE SEMANTIC VIEW {task['target_view']}`)"
+        if spec.kind == "cortex_yaml"
+        else f"Snowflake Semantic View `{spec.target_view}` (`CREATE OR REPLACE SEMANTIC VIEW {spec.target_view}`)"
     )
-    metric_name = task.get("expected_metric", "net_revenue_retention")
-    out_lang = "YAML" if task["kind"] == "cortex_yaml" else "SQL"
+    metric_name = spec.expected_metric
+    out_lang = "YAML" if spec.kind == "cortex_yaml" else "SQL"
 
     # Byte-identical neutral task instruction across all 4 arms (never leaks target formula/filter literals)
     neutral_task_prompt = (
-        f"Create {artifact_kind} for the governed domain covering `{', '.join(task['target_tables'])}` "
-        f"(migrating legacy reporting surface `{task['legacy_view_name']}`).\n"
+        f"Create {artifact_kind} for the governed domain covering `{', '.join(spec.target_tables)}` "
+        f"(migrating legacy reporting surface `{spec.legacy_view_name}`).\n"
         f"Expose the primary business metric `{metric_name}` and the relevant non-PII business dimensions.\n"
         f"Return ONLY a single valid `{out_lang.lower()}` code block."
     )
@@ -1581,7 +1546,7 @@ def build_ablation_arm_prompt(
         arm_name = "arm1_schema_plus_legacy_sql"
         context_block = (
             f"### Physical Database Schema DDL\n```sql\n{ddl_raw}\n```\n\n"
-            f"### Legacy Reporting View SQL (`{task['legacy_view_name']}`)\n```sql\n{task['legacy_view_sql'].strip()}\n```"
+            f"### Legacy Reporting View SQL (`{spec.legacy_view_name}`)\n```sql\n{spec.legacy_view_sql.strip()}\n```"
         )
     elif arm == 2:
         arm_name = "arm2_schema_plus_compiler_invariants"
@@ -1593,8 +1558,8 @@ def build_ablation_arm_prompt(
         arm_name = "arm3_full_migration_slice"
         mig_slice = build_migration_slice(
             store,
-            target_view=task["target_view"],
-            target_tables=task["target_tables"],
+            target_view=spec.target_view,
+            target_tables=list(spec.target_tables),
             fmt="xml",
         )
         slice_xml = mig_slice["rendered"]
@@ -1634,7 +1599,7 @@ def run_four_arm_ablation(models: list[str], arms: list[int], output_path: Path)
                     tmp_dir = Path(td)
                     store = _prepare_task_workspace(tmp_dir, task)
                     bundle = build_ablation_arm_prompt(store, task, arm)
-                    resp_text, elapsed = _call_model(model, bundle["full_prompt"])
+                    resp_text, elapsed = call_model_cli(model, bundle["full_prompt"])
                     grade1 = grade_migration_submission(store, task, resp_text)
                     first_pass = grade1["passed"]
                     repaired_pass = first_pass
@@ -1651,7 +1616,7 @@ def run_four_arm_ablation(models: list[str], arms: list[int], output_path: Path)
                             f"{err_summary}\n\n"
                             f"Fix every diagnostic above and return ONLY the corrected {out_lang}."
                         )
-                        resp_text2, elapsed2 = _call_model(model, repair_prompt)
+                        resp_text2, elapsed2 = call_model_cli(model, repair_prompt)
                         elapsed += elapsed2
                         final_grade = grade_migration_submission(store, task, resp_text2)
                         repaired_pass = final_grade["passed"]

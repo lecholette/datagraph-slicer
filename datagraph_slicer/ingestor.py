@@ -11,10 +11,11 @@ from pathlib import Path
 import re
 from typing import Any
 
-from jinja2 import StrictUndefined
+from jinja2 import StrictUndefined, TemplateError
 from jinja2.sandbox import SandboxedEnvironment
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 import yaml
 
 
@@ -192,7 +193,7 @@ def is_ast_pii_masked(expr_sql: str, masking_policy: str = "") -> bool:
         return True
     try:
         ast = sqlglot.parse_one(expr_sql, read="snowflake")
-    except Exception:
+    except SqlglotError:
         return False
     if ast is None:
         return False
@@ -221,7 +222,7 @@ def classify_formula_additivity(formula: str) -> tuple[str, list[str]]:
     """Classify measure additivity ('additive', 'semi_additive', 'non_additive') and derive invariants."""
     try:
         ast = sqlglot.parse_one(formula, read="snowflake")
-    except Exception:
+    except SqlglotError:
         return "unknown", []
 
     derived_invariants: list[str] = []
@@ -276,7 +277,7 @@ def normalize_sql_expr_alias_independent(
             else:
                 col.set("table", None)
         return ast.sql(dialect="snowflake")
-    except Exception:
+    except SqlglotError:
         return " ".join(sql_expr.split())
 
 
@@ -324,7 +325,7 @@ def _render_dbt_sql_sandboxed(
             target={"name": "static", "schema": "public"},
         )
         return rendered.strip(), refs, sources, cfg, "rendered"
-    except Exception:
+    except (TemplateError, ValueError, TypeError):
         # Fallback regex extraction for opaque Jinja templates
         for match in _JINJA_CONFIG_RE.finditer(sql_text):
             for k, v in _KV_RE.findall(match.group(1)):
@@ -497,7 +498,7 @@ def parse_sql_model_ast(
 
     try:
         parsed = sqlglot.parse_one(clean_sql, read="snowflake")
-    except Exception as exc:
+    except SqlglotError as exc:
         parsed = None
         diagnostics.append(
             Diagnostic(
@@ -712,11 +713,16 @@ def parse_sql_model_ast(
         json.dumps({"preds": norm_all_preds, "grain": grain}, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
 
+    limit_invariants = _detect_nondeterministic_limit_invariants(parsed, model_name, pk)
     meta_out = dict(schema_meta or {})
     meta_out["ingest_mode"] = ingest_mode
     meta_out["grain_source"] = grain_source
     meta_out["fp_rows"] = model_fp_rows
     meta_out["norm_filters"] = norm_all_preds
+    if limit_invariants:
+        meta_out["has_limit_clause"] = True
+        existing_invs = list(meta_out.get("derived_invariants") or [])
+        meta_out["derived_invariants"] = existing_invs + limit_invariants
 
     model_node = DataNode(
         node_id=model_id,
@@ -733,6 +739,34 @@ def parse_sql_model_ast(
         metadata=meta_out,
     )
     return model_node, [*cte_nodes, *col_nodes], edges, refs, sources, diagnostics
+
+
+def _detect_nondeterministic_limit_invariants(
+    parsed: exp.Expression | None,
+    model_name: str,
+    pk: str,
+) -> list[str]:
+    """Detect SELECT/CTE clauses with ORDER BY ... LIMIT N that lack a unique tie-breaker column."""
+    if parsed is None:
+        return []
+    pk_tokens = {c.strip().lower() for c in pk.split(",") if c.strip()}
+    invariants: list[str] = []
+    for sel in parsed.find_all(exp.Select):
+        limit_node = sel.args.get("limit")
+        order_node = sel.args.get("order")
+        if not (isinstance(limit_node, exp.Limit) and isinstance(order_node, exp.Order)):
+            continue
+        order_cols = [c.name.lower() for c in order_node.find_all(exp.Column) if c.name]
+        has_unique_tiebreaker = any(
+            oc.endswith("_id") or oc in pk_tokens for oc in order_cols
+        )
+        if not has_unique_tiebreaker:
+            order_sql = order_node.sql(dialect="snowflake")
+            limit_sql = limit_node.sql(dialect="snowflake")
+            invariants.append(
+                f"derived:nondeterministic_limit:Model {model_name} uses {order_sql} {limit_sql} without a unique tie-breaker column."
+            )
+    return invariants
 
 
 def _split_top_level_commas(section_body: str) -> list[str]:
@@ -924,6 +958,7 @@ def parse_semantic_view_sql(
 
     dims_block = _extract_balanced_block(raw_sql, "DIMENSIONS")
     dim_names: list[str] = []
+    expr_col_to_dim_name: dict[str, str] = {}
     for entry in _split_top_level_commas(dims_block):
         m_dim = re.search(
             r"([A-Za-z0-9_.]+)\s+AS\s+(.+?)(?=\s+WITH\s+SYNONYMS|\s+COMMENT\s*=|$)",
@@ -935,6 +970,10 @@ def parse_semantic_view_sql(
         raw_dim_name = m_dim.group(1).split(".")[-1].strip()
         dim_expr = m_dim.group(2).strip()
         dim_names.append(raw_dim_name)
+        for m_col_tok in re.finditer(r"(?:\b[A-Za-z0-9_]+\.)?([A-Za-z_][A-Za-z0-9_]*)\b", dim_expr):
+            expr_leaf = m_col_tok.group(1).strip().lower()
+            if expr_leaf not in {"date_trunc", "cast", "try_cast", "coalesce", "month", "day", "year"} and expr_leaf not in expr_col_to_dim_name:
+                expr_col_to_dim_name[expr_leaf] = raw_dim_name
         comment_m = re.search(r"COMMENT\s*=\s*'([^']*)'", entry, re.IGNORECASE)
         comment = comment_m.group(1) if comment_m else ""
         dim_id = f"dimension:{view_name}.{raw_dim_name}"
@@ -983,11 +1022,7 @@ def parse_semantic_view_sql(
         syn_m = re.search(r"WITH\s+SYNONYMS\s*=\s*\(([^)]+)\)", entry, re.IGNORECASE)
         synonyms = [s.strip().strip("'\"") for s in syn_m.group(1).split(",")] if syn_m else []
 
-        measure_grain = grain
-        if dim_names and ("report_month" in dim_names and "hierarchy" in dim_names):
-            measure_grain = "report_month, hierarchy"
-        elif dim_names and not measure_grain:
-            measure_grain = ", ".join(dim_names[:2])
+        measure_grain = _derive_measure_grain_from_dimensions(grain, expr_col_to_dim_name)
 
         sv_alias_map = (
             {k: str(v["table"]).lower() for k, v in table_aliases.items()}
@@ -1054,7 +1089,7 @@ def parse_semantic_view_sql(
                             expression=formula,
                         )
                     )
-        except Exception:
+        except SqlglotError:
             pass
 
     vqrs: list[VerifiedQuery] = []
@@ -1092,6 +1127,23 @@ def parse_semantic_view_sql(
         },
     )
     return view_node, child_nodes, edges, vqrs
+
+
+def _derive_measure_grain_from_dimensions(
+    grain: str,
+    expr_col_to_dim_name: dict[str, str],
+) -> str:
+    """Map declared grain columns to their semantic dimension aliases when exposed."""
+    if not grain:
+        return ""
+    grain_cols = [c.strip() for c in grain.split(",") if c.strip()]
+    if not grain_cols or not expr_col_to_dim_name:
+        return grain
+    mapped = [
+        expr_col_to_dim_name.get(c.split(".")[-1].strip().lower(), c)
+        for c in grain_cols
+    ]
+    return ", ".join(mapped)
 
 
 _CREATE_TABLE_HEADER_RE = re.compile(
@@ -1247,6 +1299,27 @@ def parse_snowflake_ddl_schema(
 
         pk_str = ", ".join(pk_cols)
         model_id = f"model:{id_table_key}"
+        ddl_invariants: list[str] = []
+        pk_low = [c.lower() for c in pk_cols]
+        for fk_entry in fks:
+            if fk_entry.get("is_self_reference"):
+                continue
+            fk_cols_list = [str(c) for c in fk_entry.get("fk_columns", [])]
+            parent_tbl = str(fk_entry.get("parent_table", ""))
+            parent_pks = [str(c) for c in fk_entry.get("pk_columns", [])]
+            if [c.lower() for c in fk_cols_list] != pk_low:
+                ddl_invariants.append(
+                    f"derived:high_fan_out_risk:1:N child table {short_table_name} (PK: {pk_str or 'none'}) references {parent_tbl} ({', '.join(parent_pks)}) via ({', '.join(fk_cols_list)}); pre-aggregate {short_table_name} by ({', '.join(fk_cols_list)}) in a CTE before joining to {parent_tbl} to prevent 1:N chasm-trap fan-out inflation, and join on all key columns ({', '.join(fk_cols_list)})."
+                )
+        for c_name, c_type, _ in col_defs:
+            c_low = c_name.lower()
+            if (c_low == "date" or c_low.endswith("_date")) and any(
+                t_kw in c_type for t_kw in ("text", "varchar", "char", "string")
+            ):
+                ddl_invariants.append(
+                    f"derived:date_stored_as_text:{short_table_name}.{c_name} has type {c_type.upper()}; use TRY_CAST({c_name} AS DATE) for date comparisons and intervals."
+                )
+
         nodes.append(
             DataNode(
                 node_id=model_id,
@@ -1267,6 +1340,7 @@ def parse_snowflake_ddl_schema(
                     "primary_keys": pk_cols,
                     "foreign_keys": fks,
                     "column_types": {cn: ct for cn, ct, _ in col_defs},
+                    "derived_invariants": ddl_invariants,
                 },
             )
         )
@@ -1294,6 +1368,14 @@ def parse_snowflake_ddl_schema(
                         "is_primary_key": c_name in pk_cols,
                         "is_mysql_tinyint_bool": "tinyint(1)" in c_type,
                     },
+                )
+            )
+            edges.append(
+                DataEdge(
+                    source_id=model_id,
+                    target_id=col_id,
+                    kind="HAS_COLUMN",
+                    expression=c_name,
                 )
             )
             edges.append(
@@ -1454,6 +1536,137 @@ def parse_cortex_semantic_yaml(
     return view_node, child_nodes, edges, vqrs
 
 
+def _decode_ddl_csv_to_sql(rel: str, raw_bytes: bytes, root_name: str) -> str:
+    """Decode a Snowflake/Spider2 DDL.csv file into qualified CREATE TABLE statements without altering its file_path."""
+    csv_text = raw_bytes.decode("utf-8", errors="replace")
+    reader = csv.DictReader(io.StringIO(csv_text))
+    ddl_chunks: list[str] = []
+    parts = [pt for pt in Path(rel).parts[:-1] if pt]
+    prefix = ".".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else root_name)
+
+    def _qualify_hdr(m: re.Match[str], _pfx: str = prefix) -> str:
+        kw = m.group(1)
+        tname = m.group(2).strip().strip('"`\'')
+        return m.group(0) if "." in tname else f"{kw} {_pfx}.{tname} ("
+
+    try:
+        rows = list(reader)
+    except csv.Error as exc:
+        raise ValueError(f"Invalid DDL.csv in {rel}: {exc}") from exc
+
+    for row in rows:
+        stmt = str(row.get("DDL") or row.get("ddl") or "").strip()
+        if not stmt:
+            continue
+        stmt = re.sub(
+            r"\b(CREATE\s+(?:OR\s+REPLACE\s+)?(?:TRANSIENT\s+|TEMPORARY\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s+([A-Za-z0-9_.\"'`]+)\s*\(",
+            _qualify_hdr,
+            stmt,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        ddl_chunks.append(stmt if stmt.endswith(";") else f"{stmt};")
+    return "\n\n".join(ddl_chunks)
+
+
+def _sql_type_family(type_str: str) -> str:
+    low = type_str.lower()
+    if any(k in low for k in ("int", "number", "numeric", "decimal", "float", "double", "real")):
+        return "numeric"
+    if any(k in low for k in ("text", "varchar", "char", "string")):
+        return "string"
+    if "date" in low or "time" in low:
+        return "temporal"
+    if "bool" in low:
+        return "boolean"
+    return "other"
+
+
+def _attach_cross_table_schema_invariants(nodes: dict[str, DataNode], root: Path) -> None:
+    """Attach general cross-table join-key type mismatch invariants, 1:N parent chasm-trap warnings, and companion table JSON metadata."""
+    models = [n for n in nodes.values() if n.kind == "model"]
+    id_col_types: dict[str, list[tuple[str, str, str]]] = {}
+    name_to_model_id: dict[str, str] = {}
+
+    for m in models:
+        name_to_model_id[m.name.lower()] = m.node_id
+        col_types = m.metadata.get("column_types") or {}
+        pk_set = {str(c).lower() for c in (m.metadata.get("primary_key_columns") or [])}
+        for c_name, c_type in col_types.items():
+            c_low = str(c_name).lower()
+            if c_low.endswith("_id") or c_low.startswith("id_") or c_low in pk_set:
+                fam = _sql_type_family(str(c_type))
+                if fam in {"numeric", "string"}:
+                    id_col_types.setdefault(c_low, []).append((m.name, str(c_type), fam))
+
+        # Load companion <TABLE_NAME>.json if present in the same directory as DDL.csv
+        if m.file_path.lower().endswith("ddl.csv") and root.is_dir():
+            json_cand = root / Path(m.file_path).parent / f"{m.name}.json"
+            if json_cand.is_file():
+                try:
+                    j_doc = json.loads(json_cand.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(j_doc, dict):
+                        c_names = j_doc.get("column_names") or []
+                        c_descs = j_doc.get("description") or []
+                        desc_map = {
+                            str(cn): str(cd)
+                            for cn, cd in zip(c_names, c_descs)
+                            if cn and cd
+                        }
+                        if desc_map:
+                            m.metadata["column_descriptions"] = desc_map
+                        s_rows = j_doc.get("sample_rows") or []
+                        if isinstance(s_rows, list) and s_rows and isinstance(s_rows[0], dict):
+                            chosen_row = next(
+                                (
+                                    sr
+                                    for sr in s_rows
+                                    if isinstance(sr, dict)
+                                    and not any(str(v).startswith("0E") for v in sr.values())
+                                ),
+                                s_rows[0],
+                            )
+                            compact_row = {
+                                str(k): v
+                                for k, v in list(chosen_row.items())[:8]
+                                if v is not None
+                            }
+                            m.metadata["sample_row"] = compact_row
+                except (json.JSONDecodeError, OSError, ValueError):
+                    pass
+
+    # Detect join-key type mismatches across identically named identifier columns
+    for c_low, entries in id_col_types.items():
+        fams = {e[2] for e in entries}
+        if "numeric" in fams and "string" in fams:
+            num_examples = [f"{t}({tp.upper()})" for t, tp, f in entries if f == "numeric"][:2]
+            str_examples = [f"{t}({tp.upper()})" for t, tp, f in entries if f == "string"][:2]
+            inv_msg = (
+                f"derived:join_key_type_mismatch:Join key '{c_low.upper()}' has incompatible types across tables: "
+                f"{', '.join(num_examples)} vs {', '.join(str_examples)}; use explicit CAST/TRY_CAST when joining."
+            )
+            for tbl_name, _, _ in entries:
+                mid = name_to_model_id.get(tbl_name.lower())
+                if mid and mid in nodes:
+                    invs = list(nodes[mid].metadata.get("derived_invariants") or [])
+                    if inv_msg not in invs:
+                        invs.append(inv_msg)
+                        nodes[mid].metadata["derived_invariants"] = invs
+
+    # Propagate 1:N child fan-out warnings onto referenced parent tables
+    for m in models:
+        for inv in m.metadata.get("derived_invariants") or []:
+            if inv.startswith("derived:high_fan_out_risk:"):
+                for fk in m.metadata.get("foreign_keys") or []:
+                    p_tbl = str(fk.get("parent_table") or "").lower()
+                    pid = name_to_model_id.get(p_tbl)
+                    if pid and pid in nodes:
+                        p_invs = list(nodes[pid].metadata.get("derived_invariants") or [])
+                        if inv not in p_invs:
+                            p_invs.append(inv)
+                            nodes[pid].metadata["derived_invariants"] = p_invs
+
+
 def extract_workspace(
     root: Path,
     file_blobs: dict[str, bytes] | None = None,
@@ -1480,43 +1693,12 @@ def extract_workspace(
         ext = Path(rel).suffix.lstrip(".")
         files_meta[rel] = (sha, ext, loc)
 
-    normalized_blobs: dict[str, bytes] = {}
+    ddl_csv_sql_map: dict[str, str] = {}
     for rel, raw_bytes in sorted(file_blobs.items()):
         if rel.lower().endswith("ddl.csv"):
-            try:
-                csv_text = raw_bytes.decode("utf-8", errors="replace")
-                reader = csv.DictReader(io.StringIO(csv_text))
-                ddl_chunks: list[str] = []
-                parts = [pt for pt in Path(rel).parts[:-1] if pt]
-                prefix = ".".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else root.name)
-                for row in reader:
-                    stmt = str(row.get("DDL") or row.get("ddl") or "").strip()
-                    if not stmt:
-                        continue
-
-                    def _qualify_hdr(m: re.Match[str], _pfx: str = prefix) -> str:
-                        kw = m.group(1)
-                        tname = m.group(2).strip().strip('"`\'')
-                        if "." in tname:
-                            return m.group(0)
-                        return f"{kw} {_pfx}.{tname} ("
-
-                    stmt = re.sub(
-                        r"\b(CREATE\s+(?:OR\s+REPLACE\s+)?(?:TRANSIENT\s+|TEMPORARY\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s+([A-Za-z0-9_.\"'`]+)\s*\(",
-                        _qualify_hdr,
-                        stmt,
-                        count=1,
-                        flags=re.IGNORECASE,
-                    )
-                    ddl_chunks.append(stmt if stmt.endswith(";") else f"{stmt};")
-                if ddl_chunks:
-                    synthetic_rel = rel[:-4] + ".ddl"
-                    normalized_blobs[synthetic_rel] = "\n\n".join(ddl_chunks).encode("utf-8")
-            except Exception:
-                pass
-        else:
-            normalized_blobs[rel] = raw_bytes
-    file_blobs = normalized_blobs
+            decoded_sql = _decode_ddl_csv_to_sql(rel, raw_bytes, root.name)
+            if decoded_sql:
+                ddl_csv_sql_map[rel] = decoded_sql
 
     project_name = "dbt_warehouse"
     if "dbt_project.yml" in file_blobs:
@@ -1524,7 +1706,7 @@ def extract_workspace(
             proj_cfg = yaml.safe_load(file_blobs["dbt_project.yml"].decode("utf-8")) or {}
             if isinstance(proj_cfg, dict) and proj_cfg.get("name"):
                 project_name = str(proj_cfg["name"])
-        except Exception:
+        except (yaml.YAMLError, UnicodeDecodeError, ValueError):
             pass
 
     nodes: dict[str, DataNode] = {}
@@ -1539,7 +1721,7 @@ def extract_workspace(
             continue
         try:
             doc = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
-        except Exception:
+        except (yaml.YAMLError, UnicodeDecodeError, ValueError):
             continue
         if not isinstance(doc, dict):
             continue
@@ -1635,7 +1817,7 @@ def extract_workspace(
             continue
         try:
             manifest = json.loads(raw_bytes.decode("utf-8"))
-        except Exception:
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
             continue
         if isinstance(manifest.get("metadata"), dict) and manifest["metadata"].get("project_name"):
             project_name = str(manifest["metadata"]["project_name"])
@@ -1683,12 +1865,13 @@ def extract_workspace(
     name_lookup: dict[str, str] = {}
     global_ddl_leaf_counts: dict[str, int] = {}
     for rel, raw_bytes in sorted(file_blobs.items()):
-        if not rel.endswith((".sql", ".ddl")):
+        is_ddl_csv = rel in ddl_csv_sql_map
+        if not (rel.endswith((".sql", ".ddl")) or is_ddl_csv):
             continue
-        raw_sql_scan = raw_bytes.decode("utf-8", errors="replace")
+        raw_sql_scan = ddl_csv_sql_map[rel] if is_ddl_csv else raw_bytes.decode("utf-8", errors="replace")
         if _SEMANTIC_VIEW_HEADER_RE.search(raw_sql_scan):
             continue
-        if rel.endswith(".ddl") or (
+        if is_ddl_csv or rel.endswith(".ddl") or (
             _CREATE_TABLE_HEADER_RE.search(raw_sql_scan)
             and not re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+[A-Za-z0-9_.]+\s+AS\b", raw_sql_scan, re.IGNORECASE)
         ):
@@ -1698,9 +1881,10 @@ def extract_workspace(
                 global_ddl_leaf_counts[sn] = global_ddl_leaf_counts.get(sn, 0) + 1
 
     for rel, raw_bytes in sorted(file_blobs.items()):
-        if not rel.endswith((".sql", ".ddl")):
+        is_ddl_csv = rel in ddl_csv_sql_map
+        if not (rel.endswith((".sql", ".ddl")) or is_ddl_csv):
             continue
-        raw_sql = raw_bytes.decode("utf-8", errors="replace")
+        raw_sql = ddl_csv_sql_map[rel] if is_ddl_csv else raw_bytes.decode("utf-8", errors="replace")
         if _SEMANTIC_VIEW_HEADER_RE.search(raw_sql):
             v_node, child_nodes, v_edges, vqrs = parse_semantic_view_sql(rel, raw_sql)
             if v_node is not None:
@@ -1712,7 +1896,7 @@ def extract_workspace(
                 verified_queries.extend(vqrs)
             continue
 
-        if rel.endswith(".ddl") or (
+        if is_ddl_csv or rel.endswith(".ddl") or (
             _CREATE_TABLE_HEADER_RE.search(raw_sql)
             and not re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+[A-Za-z0-9_.]+\s+AS\b", raw_sql, re.IGNORECASE)
         ):
@@ -1819,8 +2003,10 @@ def extract_workspace(
                                 kind="DEPENDS_ON",
                             )
                         )
-            except Exception:
+            except SqlglotError:
                 pass
+
+    _attach_cross_table_schema_invariants(nodes, root)
 
     # 4. Global Bind: Resolve symbolic references & propagate column/PII lineage
     resolved_edges: list[DataEdge] = []

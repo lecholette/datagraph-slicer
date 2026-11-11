@@ -10,6 +10,7 @@ import xml.sax.saxutils as saxutils
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 import yaml
 
 from .ingestor import (
@@ -96,7 +97,7 @@ def _normalize_predicate_ast(pred_text: str) -> str:
             if col.name:
                 col.set("this", exp.Identifier(this=col.name.lower(), quoted=False))
         return " ".join(ast.sql(dialect="snowflake").split())
-    except Exception:
+    except SqlglotError:
         norm = re.sub(r"!=", "<>", cleaned)
         norm = re.sub(r"\b[a-zA-Z0-9_]+\.", "", norm)
         return " ".join(norm.split())
@@ -116,33 +117,87 @@ def _split_top_level_and_ast(cond_node: exp.Expression) -> list[exp.Expression]:
     return [cond_node]
 
 
+def _is_neutral_case_else(default_node: exp.Expression | None) -> bool:
+    """Return True iff CASE ELSE branch is omitted, NULL, or numeric literal 0."""
+    if default_node is None or isinstance(default_node, exp.Null):
+        return True
+    if isinstance(default_node, exp.Paren) and default_node.this is not None:
+        return _is_neutral_case_else(default_node.this)
+    if isinstance(default_node, exp.Literal) and not default_node.is_string:
+        try:
+            return float(str(default_node.this)) == 0.0
+        except ValueError:
+            return False
+    return False
+
+
+def _case_node_positive_conjuncts(case_node: exp.Case) -> tuple[set[str], set[int]]:
+    """Return (enforced_conjuncts, guarded_column_ids) for a single CASE node."""
+    if not _is_neutral_case_else(case_node.args.get("default")):
+        return set(), set()
+
+    branch_sets: list[set[str]] = []
+    guarded_cols: set[int] = set()
+    for if_node in case_node.args.get("ifs") or []:
+        if not isinstance(if_node, exp.If):
+            continue
+        when_cond = if_node.this
+        then_val = if_node.args.get("true")
+        if when_cond is None or then_val is None or _is_neutral_case_else(then_val):
+            continue
+        then_cols = list(then_val.find_all(exp.Column))
+        if not then_cols:
+            continue
+        for c_node in then_cols:
+            guarded_cols.add(id(c_node))
+        for c_node in when_cond.find_all(exp.Column):
+            guarded_cols.add(id(c_node))
+        conjs = {
+            norm_c
+            for conj in _split_top_level_and_ast(when_cond)
+            if (norm_c := _normalize_predicate_ast(conj.sql(dialect="snowflake")))
+        }
+        branch_sets.append(conjs)
+
+    if not branch_sets:
+        return set(), set()
+    common = set(branch_sets[0])
+    for bs in branch_sets[1:]:
+        common &= bs
+    return common, guarded_cols
+
+
 def _extract_positive_case_conjuncts(expr_sql: str) -> set[str]:
-    """Extract normalized top-level AND conjuncts from positive CASE WHEN branches
-    (where the THEN branch references at least one column and is not inverted to 0/NULL).
-    """
-    out: set[str] = set()
+    """Extract normalized top-level AND conjuncts enforced across all value columns in expr_sql."""
     try:
         ast = sqlglot.parse_one(_strip_sql_comments(expr_sql), read="snowflake")
-    except Exception:
-        return out
+    except SqlglotError:
+        return set()
     if ast is None:
-        return out
-    for case_node in ast.find_all(exp.Case):
-        for if_node in case_node.args.get("ifs") or []:
-            if not isinstance(if_node, exp.If):
-                continue
-            when_cond = if_node.this
-            then_val = if_node.args.get("true")
-            if when_cond is None or then_val is None:
-                continue
-            # Ensure THEN branch actually references a measure column (not constant 0/NULL inverted branch)
-            if not list(then_val.find_all(exp.Column)):
-                continue
-            for conj in _split_top_level_and_ast(when_cond):
-                norm_c = _normalize_predicate_ast(conj.sql(dialect="snowflake"))
-                if norm_c:
-                    out.add(norm_c)
-    return out
+        return set()
+
+    case_nodes = list(ast.find_all(exp.Case))
+    if not case_nodes:
+        return set()
+
+    case_conj_sets: list[set[str]] = []
+    all_guarded_cols: set[int] = set()
+    for case_node in case_nodes:
+        c_set, guarded = _case_node_positive_conjuncts(case_node)
+        if not c_set:
+            return set()
+        case_conj_sets.append(c_set)
+        all_guarded_cols |= guarded
+
+    # Any column reference outside a valid CASE WHEN/THEN branch means unfiltered data is mixed in
+    for col in ast.find_all(exp.Column):
+        if id(col) not in all_guarded_cols:
+            return set()
+
+    enforced = set(case_conj_sets[0])
+    for cs in case_conj_sets[1:]:
+        enforced &= cs
+    return enforced
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -274,14 +329,14 @@ def validate_semantic_view_ddl(
 
         m_node = store._row_to_node(m_rows[0])
         col_rows = store.rows(
-            "SELECT name FROM nodes WHERE kind = 'column' AND LOWER(file_path) = LOWER(?) AND LOWER(qualified_name) LIKE LOWER(?)",
-            (m_node.file_path, f"{m_node.name}.%"),
+            """
+            SELECT n.name
+            FROM nodes n
+            JOIN edges e ON e.target_id = n.node_id
+            WHERE e.source_id = ? AND e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'
+            """,
+            (m_node.node_id,),
         )
-        if not col_rows:
-            col_rows = store.rows(
-                "SELECT name FROM nodes WHERE kind = 'column' AND file_path = ?",
-                (m_node.file_path,),
-            )
         phys_cols = {str(r["name"]).lower() for r in col_rows}
         alias_to_store_cols[alias_low] = phys_cols
 
@@ -416,7 +471,7 @@ def validate_semantic_view_ddl(
     def _check_expr_columns(clause_kind: str, item_name: str, expr_sql: str, default_alias: str = "") -> None:
         try:
             ast = sqlglot.parse_one(expr_sql, read="snowflake")
-        except Exception as exc:
+        except SqlglotError as exc:
             _add_diag(
                 "SV_EXPRESSION_SYNTAX_ERROR",
                 "error",
@@ -556,7 +611,7 @@ def validate_semantic_view_ddl(
                             "error",
                             f"Metric '{cn.name}' aggregate '{agg_node.sql(dialect='snowflake')}' mixes columns across non-functionally-determined table grains ({', '.join(sorted(agg_aliases))}); pre-aggregate each fact table to shared parent grain before combining.",
                         )
-        except Exception:
+        except SqlglotError:
             pass
 
     # Check required eligibility predicates (either explicit or from legacy reporting views in the store)
@@ -585,15 +640,25 @@ def validate_semantic_view_ddl(
                     for col in m_ast.find_all(exp.Column):
                         if col.table and col.table.lower() in table_aliases:
                             ref_a.add(col.table.lower())
-            except Exception:
+            except SqlglotError:
                 pass
             if not ref_a and len(table_aliases) == 1:
                 ref_a = set(table_aliases.keys())
             metric_conjunct_sets.append((pos_conjs, ref_a))
 
         for req_pred in effective_predicates:
-            cleaned_req = _strip_sql_comments(req_pred)
-            conjuncts = [c.strip() for c in re.split(r"\bAND\b", cleaned_req, flags=re.IGNORECASE) if c.strip()]
+            cleaned_req = _strip_sql_comments(req_pred).strip()
+            if not cleaned_req:
+                continue
+            try:
+                req_ast = sqlglot.parse_one(cleaned_req, read="snowflake")
+                conjuncts = (
+                    [c.sql(dialect="snowflake") for c in _split_top_level_and_ast(req_ast)]
+                    if req_ast is not None
+                    else [cleaned_req]
+                )
+            except SqlglotError:
+                conjuncts = [cleaned_req]
             for conj in conjuncts:
                 norm_conj = _normalize_predicate_ast(conj)
                 if not norm_conj or norm_conj in norm_mart_filters:
@@ -603,7 +668,7 @@ def validate_semantic_view_ddl(
                     c_ast = sqlglot.parse_one(conj, read="snowflake")
                     if c_ast is not None:
                         req_cols = {col.name.lower() for col in c_ast.find_all(exp.Column) if col.name}
-                except Exception:
+                except SqlglotError:
                     req_cols = set()
 
                 # Identify which metrics touch a table owning req_cols (directly)
@@ -671,7 +736,7 @@ def validate_cortex_yaml(
         else:
             _add_diag("SV_YAML_SYNTAX_ERROR", "error", f"Invalid YAML syntax: {exc}")
         return {"valid": False, "diagnostics": diagnostics, "issues": diagnostics}
-    except Exception as exc:
+    except yaml.YAMLError as exc:
         _add_diag("SV_YAML_SYNTAX_ERROR", "error", f"Invalid YAML syntax: {exc}")
         return {"valid": False, "diagnostics": diagnostics, "issues": diagnostics}
 
@@ -703,8 +768,13 @@ def validate_cortex_yaml(
             for dc_pre in mn_pre.metadata.get("ddl_columns", []):
                 model_wide_cols.add(str(dc_pre["name"]).lower())
             for cr_pre in store.rows(
-                "SELECT name FROM nodes WHERE kind = 'column' AND LOWER(file_path) = LOWER(?)",
-                (mn_pre.file_path,),
+                """
+                SELECT n.name
+                FROM nodes n
+                JOIN edges e ON e.target_id = n.node_id
+                WHERE e.source_id = ? AND e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'
+                """,
+                (mn_pre.node_id,),
             ):
                 model_wide_cols.add(str(cr_pre["name"]).lower())
         for sec_pre in ("dimensions", "time_dimensions", "measures", "metrics", "facts"):
@@ -747,14 +817,14 @@ def validate_cortex_yaml(
                 for dc in m_node.metadata.get("ddl_columns", []):
                     store_cols.add(str(dc["name"]).lower())
                 c_rows = store.rows(
-                    "SELECT name FROM nodes WHERE kind = 'column' AND LOWER(file_path) = LOWER(?) AND LOWER(qualified_name) LIKE LOWER(?)",
-                    (m_node.file_path, f"{m_node.name}.%"),
+                    """
+                    SELECT n.name
+                    FROM nodes n
+                    JOIN edges e ON e.target_id = n.node_id
+                    WHERE e.source_id = ? AND e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'
+                    """,
+                    (m_node.node_id,),
                 )
-                if not c_rows:
-                    c_rows = store.rows(
-                        "SELECT name FROM nodes WHERE kind = 'column' AND file_path = ?",
-                        (m_node.file_path,),
-                    )
                 for cr in c_rows:
                     store_cols.add(str(cr["name"]).lower())
 
@@ -799,7 +869,7 @@ def validate_cortex_yaml(
                                         "error",
                                         f"Cortex YAML {section} '{c_name}' expression '{c_expr}' references unknown column '{ref_col.name}' on table '{phys_table}'.",
                                     )
-                        except Exception as exc:
+                        except SqlglotError as exc:
                             _add_diag(
                                 "SV_CORTEX_EXPRESSION_SYNTAX_ERROR",
                                 "error",
@@ -844,6 +914,17 @@ def validate_cortex_yaml(
     }
 
 
+COMPILER_INVARIANTS_XML = """  <compiler_invariants>
+    <rule code="SV_DDL_GRAMMAR">Snowflake Semantic View syntax: CREATE OR REPLACE SEMANTIC VIEW <view_name> TABLES (<alias> AS <db.schema.table> PRIMARY KEY (<pk_cols>), ...) [RELATIONSHIPS (<rel_name> AS <child_alias> (<fk_cols>) REFERENCES <parent_alias> (<pk_cols>), ...)] [FACTS (<alias>.<fact> AS <row_expr>, ...)] DIMENSIONS (<alias>.<dim> AS <col_expr>, ...) METRICS (<alias>.<metric> AS <agg_expr>, ...);</rule>
+    <rule code="SV_CORTEX_YAML_GRAMMAR">Cortex Analyst YAML syntax: name: <str>, tables: [{name, base_table: {database, schema, table}, primary_key: {columns: [...]}, dimensions: [{name, expr, data_type}], time_dimensions: [{name, expr, data_type}], measures: [{name, expr, default_aggregation, data_type}]}], verified_queries: [{name, question, sql}].</rule>
+    <rule code="SV_NO_TOP_LEVEL_WHERE">Never place a top-level WHERE clause on CREATE SEMANTIC VIEW; enforce eligibility predicates in governed dbt marts or conditional CASE WHEN facts/metrics.</rule>
+    <rule code="SV_MANY_TO_ONE_RELATIONSHIPS">Every RELATIONSHIPS entry must point from child_alias (fk_cols) REFERENCES parent_alias (pk_cols) where parent_alias declares PRIMARY KEY (pk_cols) in TABLES and contains no self-references or cycles.</rule>
+    <rule code="SV_RATIO_OF_SUMS">Non-additive metrics (NRR, GRR, margin, conversion rate) must be expressed as SUM(numerator) / NULLIF(SUM(denominator), 0), never AVG(ratio).</rule>
+    <rule code="SV_MULTI_FACT_FANOUT_RISK">Never mix columns from distinct fact grains inside a single aggregate function; keep each metric aggregate owned by a single fact grain or functionally determined parent.</rule>
+    <rule code="SV_PII_GOVERNANCE">Never expose raw PII columns (email, ssn, tax_id, phone, ipv4) in DIMENSIONS, FACTS, sample_values, or verified_queries unless masked/hashed.</rule>
+  </compiler_invariants>"""
+
+
 def build_migration_slice(
     store: DataGraphStore,
     *,
@@ -885,8 +966,14 @@ def build_migration_slice(
                 ):
                     continue
             col_rows = store.rows(
-                "SELECT name, formula FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
-                (m.file_path,),
+                """
+                SELECT n.name, n.formula
+                FROM nodes n
+                JOIN edges e ON e.target_id = n.node_id
+                WHERE e.source_id = ? AND e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'
+                ORDER BY n.rowid
+                """,
+                (m.node_id,),
             )
             legacy_views.append(
                 {
@@ -925,23 +1012,30 @@ def build_migration_slice(
         table_to_alias[m.qualified_name.lower()] = alias
 
         col_rows = store.rows(
-            "SELECT name, formula, data_type, pii_tag FROM nodes WHERE kind = 'column' AND file_path = ? AND LOWER(qualified_name) LIKE LOWER(?) ORDER BY rowid",
-            (m.file_path, f"{m.name}.%"),
+            """
+            SELECT n.name, n.formula, n.data_type, n.pii_tag
+            FROM nodes n
+            JOIN edges e ON e.target_id = n.node_id
+            WHERE e.source_id = ? AND e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'
+            ORDER BY n.rowid
+            """,
+            (m.node_id,),
         )
-        if not col_rows:
-            col_rows = store.rows(
-                "SELECT name, formula, data_type, pii_tag FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
-                (m.file_path,),
+        seen_c_names: set[str] = set()
+        cols: list[dict[str, str]] = []
+        for r in col_rows:
+            nm = str(r["name"])
+            if nm in seen_c_names:
+                continue
+            seen_c_names.add(nm)
+            cols.append(
+                {
+                    "name": nm,
+                    "type": str(r["data_type"] or ""),
+                    "expr": str(r["formula"] or ""),
+                    "pii_tag": str(r["pii_tag"] or ""),
+                }
             )
-        cols = [
-            {
-                "name": str(r["name"]),
-                "type": str(r["data_type"] or ""),
-                "expr": str(r["formula"] or ""),
-                "pii_tag": str(r["pii_tag"] or ""),
-            }
-            for r in col_rows
-        ]
         physical_tables.append(
             {
                 "alias": alias,
@@ -1030,15 +1124,7 @@ def build_migration_slice(
         return payload
 
     lines = [f'<migration_slice target_view={_xml_attr(target_view)}>']
-    lines.append("  <compiler_invariants>")
-    lines.append("    <rule code=\"SV_DDL_GRAMMAR\">Snowflake Semantic View syntax: CREATE OR REPLACE SEMANTIC VIEW <view_name> TABLES (<alias> AS <db.schema.table> PRIMARY KEY (<pk_cols>), ...) [RELATIONSHIPS (<rel_name> AS <child_alias> (<fk_cols>) REFERENCES <parent_alias> (<pk_cols>), ...)] [FACTS (<alias>.<fact> AS <row_expr>, ...)] DIMENSIONS (<alias>.<dim> AS <col_expr>, ...) METRICS (<alias>.<metric> AS <agg_expr>, ...);</rule>")
-    lines.append("    <rule code=\"SV_CORTEX_YAML_GRAMMAR\">Cortex Analyst YAML syntax: name: <str>, tables: [{name, base_table: {database, schema, table}, primary_key: {columns: [...]}, dimensions: [{name, expr, data_type}], time_dimensions: [{name, expr, data_type}], measures: [{name, expr, default_aggregation, data_type}]}], verified_queries: [{name, question, sql}].</rule>")
-    lines.append("    <rule code=\"SV_NO_TOP_LEVEL_WHERE\">Never place a top-level WHERE clause on CREATE SEMANTIC VIEW; enforce eligibility predicates in governed dbt marts or conditional CASE WHEN facts/metrics.</rule>")
-    lines.append("    <rule code=\"SV_MANY_TO_ONE_RELATIONSHIPS\">Every RELATIONSHIPS entry must point from child_alias (fk_cols) REFERENCES parent_alias (pk_cols) where parent_alias declares PRIMARY KEY (pk_cols) in TABLES and contains no self-references or cycles.</rule>")
-    lines.append("    <rule code=\"SV_RATIO_OF_SUMS\">Non-additive metrics (NRR, GRR, margin, conversion rate) must be expressed as SUM(numerator) / NULLIF(SUM(denominator), 0), never AVG(ratio).</rule>")
-    lines.append("    <rule code=\"SV_MULTI_FACT_FANOUT_RISK\">Never mix columns from distinct fact grains inside a single aggregate function; keep each metric aggregate owned by a single fact grain or functionally determined parent.</rule>")
-    lines.append("    <rule code=\"SV_PII_GOVERNANCE\">Never expose raw PII columns (email, ssn, tax_id, phone, ipv4) in DIMENSIONS, FACTS, sample_values, or verified_queries unless masked/hashed.</rule>")
-    lines.append("  </compiler_invariants>")
+    lines.append(COMPILER_INVARIANTS_XML)
 
     lines.append("  <candidate_tables>")
     for pt in physical_tables:
