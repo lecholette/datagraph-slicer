@@ -104,6 +104,29 @@ datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on br
 
 ---
 
+## 4. Agent Integration (Claude Code, Cursor & Codex)
+
+The source distribution ships ready-to-use agent skills and rules so **Claude Code**, **Cursor**, **Codex CLI (`codex`)**, and **Antigravity** automatically invoke `datagraph-slicer` on SQL, `dbt`, and Snowflake Semantic View tasks:
+
+| Agent / IDE | Bundled File in Repo / Tarball | Installation Command |
+| :--- | :--- | :--- |
+| **Claude Code** | [`.claude/skills/datagraph-slicer/SKILL.md`](.claude/skills/datagraph-slicer/SKILL.md) | `mkdir -p ~/.claude/skills/datagraph-slicer && cp .claude/skills/datagraph-slicer/SKILL.md ~/.claude/skills/datagraph-slicer/SKILL.md` |
+| **Cursor** | [`.cursor/rules/datagraph-slicer.mdc`](.cursor/rules/datagraph-slicer.mdc) | `mkdir -p /path/to/repo/.cursor/rules && cp .cursor/rules/datagraph-slicer.mdc /path/to/repo/.cursor/rules/` |
+| **Codex CLI (`codex`)** | [`AGENTS.md`](AGENTS.md) & [`.claude/skills/datagraph-slicer/SKILL.md`](.claude/skills/datagraph-slicer/SKILL.md) | `mkdir -p ~/.codex/skills/datagraph-slicer && cp .claude/skills/datagraph-slicer/SKILL.md ~/.codex/skills/datagraph-slicer/SKILL.md` (or copy `AGENTS.md` into your warehouse root) |
+| **Antigravity** | [`.claude/skills/datagraph-slicer/SKILL.md`](.claude/skills/datagraph-slicer/SKILL.md) | `mkdir -p ~/.gemini/config/skills/datagraph-slicer && cp .claude/skills/datagraph-slicer/SKILL.md ~/.gemini/config/skills/datagraph-slicer/SKILL.md` |
+
+### Running with Codex CLI or Claude Code Headless
+
+```bash
+# Codex CLI (automatically reads AGENTS.md / ~/.codex/skills/datagraph-slicer/SKILL.md):
+codex exec "Use datagraph-slicer to trace revenue_usd lineage and validate semantic_views/sv_order_revenue.sql"
+
+# Claude Code CLI (automatically loads ~/.claude/skills/datagraph-slicer/SKILL.md):
+claude -p "Use datagraph-slicer to route and write the SQL query for uninsured bank assets over 10B"
+```
+
+---
+
 ## Architectural & Benchmark Docs
 
 - **Hardest Enterprise Data Benchmarks Report (2026)**: [`docs/hardest_data_benchmarks_report_2026.md`](docs/hardest_data_benchmarks_report_2026.md)

@@ -1,4 +1,6 @@
-include README.md LICENSE NOTICE pyproject.toml
+include README.md LICENSE NOTICE AGENTS.md pyproject.toml
+recursive-include .claude *.md
+recursive-include .cursor *.mdc
 recursive-include examples *
 recursive-include benchmarks *.py *.json
 recursive-include tests *.py

@@ -1,0 +1,53 @@
+---
+description: Use datagraph-slicer for SQL, dbt models, DDL schemas, Snowflake Semantic Views, and Cortex Analyst YAML tasks to prevent fan-out chasm traps, ratio averaging errors, dropped WHERE filters, and schema token overload.
+globs:
+  - "**/*.sql"
+  - "**/schema.yml"
+  - "**/sources.yml"
+  - "**/dbt_project.yml"
+  - "**/DDL.csv"
+  - "**/*semantic*.yaml"
+  - "**/*cortex*.yaml"
+alwaysApply: false
+---
+
+# datagraph-slicer — Cursor Agent Rule
+
+When answering questions, debugging lineage, authoring SQL/`dbt` models, or migrating views to Snowflake Semantic Views / Cortex Analyst YAML in this repository, use the `datagraph-slicer` CLI before reading raw warehouse files.
+
+## 1. Standard Workflow
+
+```bash
+# 1. Index the warehouse / dbt project (<50ms):
+datagraph-slicer sync .
+
+# 2. Route the task prompt to top candidate tables, join bridges, and <semantic_slice>:
+datagraph-slicer route "<task or question>" --project-root .
+
+# 3. Trace column-level lineage & WHERE filter divergences across CTEs:
+datagraph-slicer flow <model_or_measure> --column <col> --direction backward
+
+# 4. Check downstream blast radius before modifying staging/mart columns:
+datagraph-slicer impact <table_or_column>
+```
+
+## 2. Snowflake Semantic Views & Cortex Analyst YAML
+
+Before creating or editing `CREATE OR REPLACE SEMANTIC VIEW` DDL or Cortex Analyst `.yaml`:
+
+1. Extract the migration slice for the target mart or legacy view:
+   ```bash
+   datagraph-slicer slice <legacy_view_or_mart> --purpose migration
+   ```
+2. Validate the resulting `.sql` or `.yaml` offline before completing the task:
+   ```bash
+   datagraph-slicer validate path/to/semantic_view.sql --legacy-view path/to/legacy_view.sql
+   datagraph-slicer validate path/to/cortex_model.yaml
+   ```
+
+## 3. Non-Negotiable Semantic Invariants
+
+- **No Multi-Fact Fan-Out (`SV_MULTI_FACT_FANOUT_RISK`)**: Never join two 1:N fact tables in the same `SELECT` without pre-aggregating each fact table to the shared parent key in separate CTEs first.
+- **Ratio of Sums (`SV_NON_ADDITIVE_RATIO_AVERAGING`)**: Always express rate/ratio metrics as `SUM(numerator) / NULLIF(SUM(denominator), 0)`, never `AVG(ratio)`.
+- **No Top-Level `WHERE` on Semantic Views (`SV_INVALID_TOP_LEVEL_WHERE`)**: Snowflake `CREATE SEMANTIC VIEW` forbids top-level `WHERE`; preserve legacy eligibility filters inside `CASE WHEN <predicate> THEN <expr> END` facts/metrics.
+- **No Unmasked PII (`SV_METADATA_PII_LEAK`)**: Never expose raw `email`, `ssn`, `tax_id`, `phone`, or `ipv4` columns in `DIMENSIONS`, `FACTS`, `sample_values`, or `verified_queries`.
