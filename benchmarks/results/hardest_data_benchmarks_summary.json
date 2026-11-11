@@ -1,0 +1,425 @@
+{
+  "benchmark": "hardest_enterprise_data_benchmarks_2026_v1",
+  "sources": [
+    "Spider 2.0-Snow (xlang-ai/Spider2/spider2-snow)",
+    "ADE-bench (dbt-labs/ade-bench)",
+    "SpotIt+ / VeriEQL Multi-Fact Chasm Trap Suite"
+  ],
+  "tasks_count": 6,
+  "models": {
+    "claude-haiku-5-5": {
+      "baseline": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "baseline",
+          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 4668,
+          "elapsed_s": 14.95,
+          "diagnostic": "EXCEPT ALL bag mismatch (8 differing rows): expected [('Silicon Valley Bridge Bank', 88.0), ('Signature Bank NY', 85.0), ('First Republic Bank', 68.0), ('Comerica Bank', 55.0)], got [('Silicon Valley Bridge Bank', 99.88), ('Signature Bank NY', 99.85), ('First Republic Bank', 99.68), ('Comerica Bank', 99.55)]"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "mode": "baseline",
+          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 4187,
+          "elapsed_s": 21.54,
+          "diagnostic": "DuckDB execution error: Catalog Error: Table with name WIPO_FIELD does not exist!\nDid you mean \"WIPO\"?\n\nLINE 21:           JOIN WIPO_FIELD wf\n                        ^^^^^^^^^^^^^"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "baseline",
+          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 2273,
+          "elapsed_s": 13.19,
+          "diagnostic": "DuckDB execution error: Binder Error: Referenced column \"category\" not found in FROM clause!\nCandidate bindings: \"lap_type\", \"position\"\n\nLINE 10:   AND category IN ('Retirements', 'Pit Stops', 'Start-Related...\n               ^^^^^^^^"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "baseline",
+          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 7879,
+          "elapsed_s": 30.6,
+          "diagnostic": "DuckDB execution error: Catalog Error: Table with name \"f1.main.stg_f1_dataset__results\" does not exist because schema \"f1.main\" does not exist.\n\nLINE 4: with driver_metrics as (\n                    ^"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "baseline",
+          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 9277,
+          "elapsed_s": 7.02,
+          "diagnostic": "EXCEPT ALL bag mismatch (3 differing rows): expected [('WS_100', 'U_01', 'Engineering', 'admin'), ('WS_100', 'U_02', 'Finance', 'member'), ('WS_300', 'U_09', 'Platform', 'owner')], got []"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "baseline",
+          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 670,
+          "elapsed_s": 11.01,
+          "diagnostic": "EXCEPT ALL bag mismatch (2 differing rows): expected [('ENTERPRISE', 300.0, 7.0), ('MID_MARKET', 50.0, 1.0)], got []"
+        }
+      ],
+      "with_datagraph_slicer": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 573,
+          "elapsed_s": 10.79,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 655,
+          "elapsed_s": 17.02,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 617,
+          "elapsed_s": 18.63,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 2387,
+          "elapsed_s": 8.55,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 835,
+          "elapsed_s": 6.5,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 417,
+          "elapsed_s": 8.94,
+          "diagnostic": "OK"
+        }
+      ]
+    },
+    "claude-sonnet-5-5": {
+      "baseline": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "baseline",
+          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 4668,
+          "elapsed_s": 10.49,
+          "diagnostic": "EXCEPT ALL bag mismatch (8 differing rows): expected [('Silicon Valley Bridge Bank', 88.0), ('Signature Bank NY', 85.0), ('First Republic Bank', 68.0), ('Comerica Bank', 55.0)], got [('Silicon Valley Bridge Bank', 99.88), ('Signature Bank NY', 99.85), ('First Republic Bank', 99.68), ('Comerica Bank', 99.55)]"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "mode": "baseline",
+          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 4187,
+          "elapsed_s": 11.4,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "baseline",
+          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 2273,
+          "elapsed_s": 15.29,
+          "diagnostic": "EXCEPT ALL bag mismatch (3 differing rows): expected [('Start-Related', 2), ('On-Track', 2), ('Pit Stops', 1), ('Retirements', 1)], got [('On-Track', 1), ('Pit Stops', 1), ('Retirements', 1)]"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "baseline",
+          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 7879,
+          "elapsed_s": 35.31,
+          "diagnostic": "EXCEPT ALL bag mismatch (2 differing rows): expected [('most_fastest_laps',), ('oldest_race_winners_in_modern_era',), ('most_retirements',), ('most_wins',)], got [('most_fastest_laps',), ('most_races',), ('most_wins',), ('oldest_race_winners_in_modern_era',)]"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "baseline",
+          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 9277,
+          "elapsed_s": 3.94,
+          "diagnostic": "EXCEPT ALL bag mismatch (3 differing rows): expected [('WS_100', 'U_01', 'Engineering', 'admin'), ('WS_100', 'U_02', 'Finance', 'member'), ('WS_300', 'U_09', 'Platform', 'owner')], got []"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "baseline",
+          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 670,
+          "elapsed_s": 8.37,
+          "diagnostic": "OK"
+        }
+      ],
+      "with_datagraph_slicer": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 573,
+          "elapsed_s": 6.3,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 655,
+          "elapsed_s": 11.18,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 617,
+          "elapsed_s": 11.74,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 2387,
+          "elapsed_s": 4.52,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 835,
+          "elapsed_s": 3.71,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 417,
+          "elapsed_s": 5.63,
+          "diagnostic": "OK"
+        }
+      ]
+    },
+    "codex": {
+      "baseline": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "baseline",
+          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 4668,
+          "elapsed_s": 21.29,
+          "diagnostic": "EXCEPT ALL bag mismatch (8 differing rows): expected [('Silicon Valley Bridge Bank', 88.0), ('Signature Bank NY', 85.0), ('First Republic Bank', 68.0), ('Comerica Bank', 55.0)], got [('Silicon Valley Bridge Bank', 99.88), ('Signature Bank NY', 99.85), ('First Republic Bank', 99.68), ('Comerica Bank', 99.55)]"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "mode": "baseline",
+          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 4187,
+          "elapsed_s": 25.44,
+          "diagnostic": "DuckDB execution error: Catalog Error: Table with name WIPO_FIELD does not exist!\nDid you mean \"WIPO\"?\n\nLINE 23:           JOIN WIPO_FIELD f\n                        ^^^^^^^^^^^^"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "baseline",
+          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 2273,
+          "elapsed_s": 23.63,
+          "diagnostic": "EXCEPT ALL bag mismatch (4 differing rows): expected [('Start-Related', 2), ('On-Track', 2), ('Pit Stops', 1), ('Retirements', 1)], got [('On-Track', 1), ('Start-Related', 3), ('Pit Stops', 1), ('Retirements', 1)]"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "baseline",
+          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 7879,
+          "elapsed_s": 21.54,
+          "diagnostic": "DuckDB execution error: Catalog Error: Table with name \"f1.main.stg_f1_dataset__results\" does not exist because schema \"f1.main\" does not exist.\n\nLINE 10:     SELECT 'most_pole_positions', pole_positions, 20\n                                                         ^"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "baseline",
+          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 9277,
+          "elapsed_s": 8.96,
+          "diagnostic": "EXCEPT ALL bag mismatch (3 differing rows): expected [('WS_100', 'U_01', 'Engineering', 'admin'), ('WS_100', 'U_02', 'Finance', 'member'), ('WS_300', 'U_09', 'Platform', 'owner')], got []"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "baseline",
+          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "first_pass": false,
+          "passed": false,
+          "context_tokens": 670,
+          "elapsed_s": 10.31,
+          "diagnostic": "EXCEPT ALL bag mismatch (2 differing rows): expected [('ENTERPRISE', 300.0, 7.0), ('MID_MARKET', 50.0, 1.0)], got []"
+        }
+      ],
+      "with_datagraph_slicer": [
+        {
+          "task_id": "S2_SNOW_SF002_BANK_UNINSURED_ASSETS",
+          "benchmark_source": "Spider 2.0-Snow (sf002 / FINANCE__ECONOMICS \u2014 50 tables, 441 cols)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "db3b22a937495601d61f878369e43bcfa878176d0ef700a22e08c84a8f858f6d",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 573,
+          "elapsed_s": 12.25,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_BQ128_PATENT_CITATIONS",
+          "benchmark_source": "Spider 2.0-Snow (sf_bq128 / PATENTSVIEW \u2014 59 tables, 304 cols + external doc)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "613b6788b947e77cc92e2fa59fff666c6d95f63f08bc795d838d36ba61d56342",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 655,
+          "elapsed_s": 24.6,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "S2_SNOW_SF_LOCAL336_F1_OVERTAKES",
+          "benchmark_source": "Spider 2.0-Snow (sf_local336 / F1 \u2014 29 tables, 231 cols + f1_overtake.md)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "27c6c633bf03b81589dffa765afd02dacd346957657dc3f4fb40c8b8a563dd1f",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 617,
+          "elapsed_s": 20.09,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_F1003_TIE_BREAKING_RCA",
+          "benchmark_source": "ADE-bench (f1003 / dbt F1 \u2014 52 models, 404 nodes, 731 edges)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "fca1bc5c5c59b19bd0eef7878b4b74c97c4f21fed1c20b40769f7375c50a654e",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 2387,
+          "elapsed_s": 8.13,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "ADE_HELIXOPS_SAAS017_ROSTER_LINEAGE",
+          "benchmark_source": "ADE-bench (helixops_saas017 / dbt HelixOps SaaS \u2014 29 models, 596 nodes, 1,070 edges)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "f7d7f1d13c371b7f0d2f3c70f87479c381b5e20bd7087c90b4ab8abea3505ea5",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 835,
+          "elapsed_s": 8.51,
+          "diagnostic": "OK"
+        },
+        {
+          "task_id": "SPOTIT_CHASM_TRAP_MULTI_FACT",
+          "benchmark_source": "SpotIt+ / VeriEQL Multi-Fact Chasm Trap & Composite Tenant Isolation (audit_sentinel)",
+          "mode": "with_datagraph_slicer",
+          "task_prompt_sha256": "9622e023b1a4bad79e6d117f75e9531aef2657305653f9023079bdc3720e834c",
+          "first_pass": true,
+          "passed": true,
+          "context_tokens": 417,
+          "elapsed_s": 14.95,
+          "diagnostic": "OK"
+        }
+      ]
+    }
+  }
+}

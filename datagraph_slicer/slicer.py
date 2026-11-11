@@ -114,40 +114,67 @@ def _induce_relation_context(
             )
 
     resolved_terminals: set[str] = set()
+    unresolved_terminals: set[str] = set()
     for t in terminal_ids:
-        if t in relation_by_id:
-            resolved_terminals.add(t)
-        elif t.lower() in name_to_id:
-            resolved_terminals.add(name_to_id[t.lower()])
+        t_str = str(t).strip()
+        if not t_str:
+            continue
+        if t_str in relation_by_id:
+            resolved_terminals.add(t_str)
+        elif t_str.lower() in name_to_id:
+            resolved_terminals.add(name_to_id[t_str.lower()])
+        else:
+            unresolved_terminals.add(t_str)
 
-    # 3. Discover connected legacy views and pull their physical dependencies into terminals
+    def _is_legacy_view_node(n: DataNode) -> bool:
+        return (
+            "view" in n.file_path.lower() or n.name.lower().startswith(("v_", "vw_", "rpt_"))
+        ) and not n.metadata.get("ddl_table")
+
+    def _transitive_upstreams(start_id: str) -> set[str]:
+        seen_up: set[str] = set()
+        queue_up = list(upstreams.get(start_id, set()))
+        while queue_up:
+            cur_up = queue_up.pop(0)
+            if cur_up in seen_up:
+                continue
+            seen_up.add(cur_up)
+            for nxt_up in upstreams.get(cur_up, set()):
+                if nxt_up not in seen_up:
+                    queue_up.append(nxt_up)
+        return seen_up
+
+    # 3. Discover connected legacy views (including transitive upstream physical tables)
     legacy_view_ids: list[str] = []
     if include_connected_legacy_views and resolved_terminals:
         for nid, n in sorted(relation_by_id.items()):
-            is_lv = (
-                "view" in n.file_path.lower() or n.name.lower().startswith(("v_", "vw_", "rpt_"))
-            ) and not n.metadata.get("ddl_table")
-            if not is_lv:
+            if not _is_legacy_view_node(n):
                 continue
-            lv_ups = upstreams.get(nid, set())
+            lv_ups = _transitive_upstreams(nid)
             if nid in resolved_terminals or (lv_ups & resolved_terminals):
-                legacy_view_ids.append(nid)
+                if nid not in legacy_view_ids:
+                    legacy_view_ids.append(nid)
                 for up_id in lv_ups:
                     up_node = relation_by_id.get(up_id)
-                    if up_node and not (
-                        ("view" in up_node.file_path.lower() or up_node.name.lower().startswith(("v_", "vw_", "rpt_")))
-                        and not up_node.metadata.get("ddl_table")
-                    ):
+                    if up_node and not _is_legacy_view_node(up_node):
+                        resolved_terminals.add(up_id)
+    elif resolved_terminals:
+        # Even when include_connected_legacy_views is False, if a caller explicitly passed a legacy view as a terminal,
+        # expand its transitive upstream physical tables so physical_terminals is non-empty.
+        for nid in list(resolved_terminals):
+            n = relation_by_id.get(nid)
+            if n and _is_legacy_view_node(n):
+                if nid not in legacy_view_ids:
+                    legacy_view_ids.append(nid)
+                for up_id in _transitive_upstreams(nid):
+                    up_node = relation_by_id.get(up_id)
+                    if up_node and not _is_legacy_view_node(up_node):
                         resolved_terminals.add(up_id)
 
     physical_terminals = sorted(
-        nid
-        for nid in resolved_terminals
-        if not (
-            ("view" in relation_by_id[nid].file_path.lower() or relation_by_id[nid].name.lower().startswith(("v_", "vw_", "rpt_")))
-            and not relation_by_id[nid].metadata.get("ddl_table")
-        )
+        nid for nid in resolved_terminals if not _is_legacy_view_node(relation_by_id[nid])
     )
+    has_all_requested = len(unresolved_terminals) == 0 and len(physical_terminals) > 0
 
     if len(physical_terminals) <= 1:
         return InducedContext(
@@ -158,7 +185,7 @@ def _induce_relation_context(
             algorithm="exact_dp",
             optimality="proven",
             connector_cost=0,
-            complete=True,
+            complete=has_all_requested,
         )
 
     # Filter vertices to physical relations for FK/bridge Steiner induction
@@ -269,19 +296,81 @@ def _induce_relation_context(
             algorithm="exact_dp",
             optimality="proven",
             connector_cost=int(best_cost),
-            complete=True,
+            complete=has_all_requested,
         )
 
-    # Fallback KMB approximation for k > 8
+    # Kou-Markowsky-Berman (KMB) 2-approximation for k > 8:
+    # 1. Compute shortest paths from each terminal to all physical vertices
+    term_dist: dict[str, dict[str, int]] = {}
+    term_prev: dict[str, dict[str, tuple[str, str]]] = {}
+    for t_nid in physical_terminals:
+        dist_map: dict[str, int] = {v: INF for v in vertices}
+        prev_map: dict[str, tuple[str, str]] = {}
+        dist_map[t_nid] = 0
+        pq_kmb: list[tuple[int, str]] = [(0, t_nid)]
+        while pq_kmb:
+            d_u, u_nid = heapq.heappop(pq_kmb)
+            if d_u > dist_map[u_nid]:
+                continue
+            for v_nid, w, eid in sorted(adj.get(u_nid, [])):
+                if v_nid not in dist_map:
+                    continue
+                nd = d_u + w
+                if nd < dist_map[v_nid]:
+                    dist_map[v_nid] = nd
+                    prev_map[v_nid] = (u_nid, eid)
+                    heapq.heappush(pq_kmb, (nd, v_nid))
+        term_dist[t_nid] = dist_map
+        term_prev[t_nid] = prev_map
+
+    # 2. Build metric closure edges between terminal pairs and run Kruskal MST
+    closure_edges: list[tuple[int, str, str]] = []
+    for i in range(k):
+        ti = physical_terminals[i]
+        for j in range(i + 1, k):
+            tj = physical_terminals[j]
+            d_ij = term_dist[ti].get(tj, INF)
+            if d_ij < INF:
+                closure_edges.append((d_ij, ti, tj))
+    closure_edges.sort()
+
+    uf_parent = {t: t for t in physical_terminals}
+
+    def _uf_find(x: str) -> str:
+        while uf_parent[x] != x:
+            uf_parent[x] = uf_parent[uf_parent[x]]
+            x = uf_parent[x]
+        return x
+
+    induced_kmb_nodes: set[str] = set(physical_terminals)
+    induced_kmb_edges: set[str] = set()
+    mst_merges = 0
+    for _, ti, tj in closure_edges:
+        ri, rj = _uf_find(ti), _uf_find(tj)
+        if ri != rj:
+            uf_parent[ri] = rj
+            mst_merges += 1
+            # Expand shortest path from ti to tj
+            cur = tj
+            while cur != ti and cur in term_prev[ti]:
+                p_node, eid = term_prev[ti][cur]
+                induced_kmb_nodes.add(cur)
+                induced_kmb_nodes.add(p_node)
+                if eid:
+                    induced_kmb_edges.add(eid)
+                cur = p_node
+
+    kmb_complete = has_all_requested and (mst_merges == k - 1)
+    kmb_cost = sum(links_by_id[eid].cost for eid in induced_kmb_edges if eid in links_by_id)
     return InducedContext(
         terminals=frozenset(physical_terminals),
-        relation_ids=frozenset(physical_terminals),
-        connector_edge_ids=(),
+        relation_ids=frozenset(induced_kmb_nodes),
+        connector_edge_ids=tuple(sorted(induced_kmb_edges)),
         legacy_view_ids=tuple(legacy_view_ids),
         algorithm="kmb",
         optimality="approximate",
-        connector_cost=0,
-        complete=True,
+        connector_cost=int(kmb_cost),
+        complete=kmb_complete,
     )
 
 

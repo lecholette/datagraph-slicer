@@ -6,6 +6,9 @@ import json
 import re
 from typing import Any
 
+import sqlglot
+from sqlglot import exp
+
 from .ingestor import AnchorNotFoundError, DataNode, normalize_sql_expr_alias_independent
 from .store import DataGraphStore
 
@@ -113,15 +116,39 @@ def _assess_join_fan_out_risk(store: DataGraphStore, join_str: str) -> str:
     if not grain_cols:
         return "unknown"
 
-    # Extract columns bound to the right-hand joined table in equality predicates
+    # Extract columns bound to the right-hand joined table ONLY in top-level conjunctive equality (exp.EQ) predicates
     bound_right_cols: set[str] = set()
-    for qual, col in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)", on_clause):
-        if qual.lower() in right_qualifiers:
-            bound_right_cols.add(col.lower())
+    try:
+        on_ast = sqlglot.parse_one(on_clause, read="snowflake")
+        if on_ast is not None:
+            def _collect_conjuncts(node: exp.Expression) -> list[exp.Expression]:
+                if isinstance(node, exp.Paren) and node.this is not None:
+                    return _collect_conjuncts(node.this)
+                if isinstance(node, exp.And):
+                    res: list[exp.Expression] = []
+                    if node.this is not None:
+                        res.extend(_collect_conjuncts(node.this))
+                    if node.expression is not None:
+                        res.extend(_collect_conjuncts(node.expression))
+                    return res
+                return [node]
 
-    # If the ON clause uses unqualified columns, allow unqualified matches only if not qualified by another alias
-    if not bound_right_cols and "." not in on_clause:
-        bound_right_cols = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", on_clause)}
+            for conj in _collect_conjuncts(on_ast):
+                if not isinstance(conj, exp.EQ):
+                    continue
+                lhs, rhs = conj.this, conj.expression
+                if isinstance(lhs, exp.Column) and isinstance(rhs, exp.Column):
+                    lq = (lhs.table or "").lower()
+                    rq = (rhs.table or "").lower()
+                    if rq in right_qualifiers and lq not in right_qualifiers:
+                        bound_right_cols.add((rhs.name or "").lower())
+                    elif lq in right_qualifiers and rq not in right_qualifiers:
+                        bound_right_cols.add((lhs.name or "").lower())
+                    elif not lq and not rq and "." not in on_clause:
+                        bound_right_cols.add((lhs.name or "").lower())
+                        bound_right_cols.add((rhs.name or "").lower())
+    except Exception:
+        bound_right_cols = set()
 
     if grain_cols.issubset(bound_right_cols):
         return "none"

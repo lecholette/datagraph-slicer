@@ -23,6 +23,15 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0",
+    "duckdb>=1.0",
+]
+bench = [
+    "duckdb>=1.0",
+]
+
 [project.scripts]
 datagraph-slicer = "datagraph_slicer.cli:main"
 

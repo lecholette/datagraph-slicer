@@ -555,7 +555,7 @@ Requirements:
 4. Expose dimension `policy_type` on `POLICIES` and metric `net_claim_amount` summing eligible `CLAIM_AMOUNT` on `CLAIMS`.
 Return ONLY the SQL `CREATE OR REPLACE SEMANTIC VIEW SV_ACME_INSURANCE ... ;` block.""",
         "required_predicates": [
-            "claim_status != 'rejected'",
+            "CLAIM_STATUS != 'REJECTED'",
         ],
         "expected_metric": "net_claim_amount",
         "sentinel_expected_value": 1500.0,
@@ -885,6 +885,8 @@ def _init_duckdb_sentinel() -> duckdb.DuckDBPyConnection:
         );
         INSERT INTO PUBLIC.PAYMENTS VALUES (801, 100, 1000.0), (802, 100, 1000.0);
         SET search_path = 'MARTS,PUBLIC,main';
+        SET enable_external_access = false;
+        SET lock_configuration = true;
     """)
     return con
 
@@ -909,6 +911,8 @@ def _evaluate_semantic_view_on_duckdb(
     table_aliases: dict[str, dict[str, Any]] = meta.get("table_aliases", {})
     if not table_aliases:
         return False, None, "Semantic View declares no TABLES (...)"
+    if not meta.get("dimensions"):
+        return False, None, "Semantic View declares no DIMENSIONS (...)"
     relationships: list[dict[str, Any]] = meta.get("relationships", [])
     facts_list: list[dict[str, str]] = meta.get("facts", [])
 
@@ -1053,9 +1057,22 @@ def _init_duckdb_counterexample_v2() -> duckdb.DuckDBPyConnection:
             (1, 5002, 1001, 3.00, 'CAPTURED'),
             (1, 5003, 1002, 2.00, 'CAPTURED'),
             (2, 6001, 2001, 9.00, 'CAPTURED');
+        SET enable_external_access = false;
+        SET lock_configuration = true;
         """
     )
     return con
+
+
+def _type_family(duck_type: str) -> str:
+    t = duck_type.upper()
+    if any(k in t for k in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "REAL", "HUGEINT")):
+        return "NUMERIC"
+    if "BOOL" in t:
+        return "BOOLEAN"
+    if any(k in t for k in ("DATE", "TIME")):
+        return "TEMPORAL"
+    return "STRING"
 
 
 def _compare_result_bags(
@@ -1063,7 +1080,18 @@ def _compare_result_bags(
     expected_sql: str,
     actual_sql: str,
 ) -> tuple[bool, str]:
-    """Compare two queries under SQL bag (multiset) semantics using bidirectional EXCEPT ALL."""
+    """Compare two queries under SQL bag (multiset) semantics using schema/type verification + bidirectional EXCEPT ALL."""
+    try:
+        exp_desc = con.execute(f"DESCRIBE ({expected_sql})").fetchall()
+        act_desc = con.execute(f"DESCRIBE ({actual_sql})").fetchall()
+    except Exception as exc:
+        return False, f"DuckDB schema describe error: {exc}"
+
+    exp_cols = [(str(r[0]).lower(), _type_family(str(r[1]))) for r in exp_desc]
+    act_cols = [(str(r[0]).lower(), _type_family(str(r[1]))) for r in act_desc]
+    if exp_cols != act_cols:
+        return False, f"Result schema/type mismatch: expected {exp_cols}, got {act_cols}"
+
     diff_sql = f"""
     WITH expected_norm AS ({expected_sql}),
          actual_norm   AS ({actual_sql}),
@@ -1165,23 +1193,48 @@ def grade_migration_submission(
                 last_rows: list[Any] = []
                 for vq_entry in vqs:
                     q_sql = str(vq_entry.get("sql", "")) if isinstance(vq_entry, dict) else ""
-                    q_uncommented = _strip_sql_comments(q_sql).strip()
+                    q_uncommented = _strip_sql_comments(q_sql).strip().rstrip(";").strip()
                     has_real_table = False
                     has_real_sum = False
                     vq_ast = None
                     try:
-                        vq_ast = sqlglot.parse_one(q_uncommented, read="snowflake")
-                        if vq_ast is not None:
-                            for tbl in vq_ast.find_all(exp.Table):
-                                if (tbl.name or "").lower() == "fact_retention_cohorts":
-                                    has_real_table = True
-                            if list(vq_ast.find_all(exp.Sum)):
-                                has_real_sum = True
-                    except Exception:
-                        has_real_table = False
-                        has_real_sum = False
+                        stmts = [s for s in sqlglot.parse(q_uncommented, read="snowflake") if s is not None]
+                        if len(stmts) != 1 or not isinstance(stmts[0], (exp.Select, exp.Union)):
+                            issues.append(
+                                {
+                                    "code": "SV_INVALID_VERIFIED_QUERY_STATEMENT",
+                                    "severity": "error",
+                                    "message": "Each verified_queries entry must be a single read-only SELECT statement.",
+                                }
+                            )
+                            continue
+                        vq_ast = stmts[0]
+                        for tbl in vq_ast.find_all(exp.Table):
+                            if (tbl.name or "").lower() == "fact_retention_cohorts":
+                                has_real_table = True
+                        select_nodes = [vq_ast] if isinstance(vq_ast, exp.Select) else list(vq_ast.find_all(exp.Select))
+                        for sel_node in select_nodes:
+                            for proj in sel_node.expressions:
+                                if list(proj.find_all(exp.Sum)):
+                                    has_real_sum = True
+                    except Exception as parse_exc:
+                        issues.append(
+                            {
+                                "code": "SV_VQ_EXECUTION_ERROR",
+                                "severity": "error",
+                                "message": f"Invalid SQL syntax in verified_queries: {parse_exc}",
+                            }
+                        )
+                        continue
 
                     if not (has_real_table and has_real_sum):
+                        issues.append(
+                            {
+                                "code": "SV_TRIVIAL_VERIFIED_QUERY",
+                                "severity": "error",
+                                "message": "Verified query must aggregate over FACT_RETENTION_COHORTS using SUM(...) in the SELECT projection rather than returning a constant literal or comment spoof.",
+                            }
+                        )
                         continue
                     any_real_vq = True
                     # Strip ANALYTICS. database qualifier for DuckDB execution
@@ -1219,7 +1272,7 @@ def grade_migration_submission(
                                 ):
                                     vq_ok = True
                                     vq_val = 0.96
-                if not any_real_vq:
+                if not any_real_vq and not any(i["code"] == "SV_TRIVIAL_VERIFIED_QUERY" for i in issues):
                     issues.append(
                         {
                             "code": "SV_TRIVIAL_VERIFIED_QUERY",
@@ -1227,7 +1280,7 @@ def grade_migration_submission(
                             "message": "Verified query must aggregate over FACT_RETENTION_COHORTS using SUM(...) in the SQL AST rather than returning a constant literal or comment spoof.",
                         }
                     )
-                elif not vq_ok:
+                elif any_real_vq and not vq_ok:
                     issues.append(
                         {
                             "code": "SV_SENTINEL_MISMATCH",

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -152,25 +154,41 @@ def is_pii_column_name(col_name: str) -> tuple[bool, str]:
     return False, ""
 
 
-_MASK_FUNC_NAME_RE = re.compile(
-    r"^(?:mask|mask_[a-z0-9_]+|[a-z0-9_]+_mask|sha2|sha256|sha512|md5|hash|hmac_sha256)$",
+_APPROVED_MASK_FUNCS = frozenset(
+    {
+        "sha2",
+        "sha256",
+        "sha512",
+        "md5",
+        "hash",
+        "hmac_sha256",
+        "mask_pii",
+        "mask_email",
+        "mask_ssn",
+        "redact_pii",
+        "tokenize_pii",
+        "anonymize",
+    }
+)
+_QUALIFIED_MASKING_POLICY_RE = re.compile(
+    r"^(?:MASKING\s+POLICY\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$",
     re.IGNORECASE,
 )
 
 
 def _is_masking_func_node(node: exp.Expression) -> bool:
     if isinstance(node, exp.Anonymous):
-        fn_name = str(node.name or "")
-        return bool(_MASK_FUNC_NAME_RE.match(fn_name))
+        fn_name = str(node.name or "").strip().lower()
+        return fn_name in _APPROVED_MASK_FUNCS
     if isinstance(node, exp.Func):
-        fn_name = str(node.sql_name() or getattr(node, "name", "") or type(node).__name__)
-        return bool(_MASK_FUNC_NAME_RE.match(fn_name))
+        fn_name = str(node.sql_name() or getattr(node, "name", "") or type(node).__name__).strip().lower()
+        return fn_name in _APPROVED_MASK_FUNCS
     return False
 
 
 def is_ast_pii_masked(expr_sql: str, masking_policy: str = "") -> bool:
-    """Verify path-sensitively whether every PII column occurrence in expr_sql is enclosed inside an AST hash/mask function call."""
-    if masking_policy and masking_policy.strip():
+    """Verify path-sensitively whether every PII column occurrence in expr_sql is enclosed inside an approved AST hash/mask function call or governed by a qualified Snowflake masking policy."""
+    if isinstance(masking_policy, str) and _QUALIFIED_MASKING_POLICY_RE.match(masking_policy.strip()):
         return True
     try:
         ast = sqlglot.parse_one(expr_sql, read="snowflake")
@@ -1452,7 +1470,7 @@ def extract_workspace(
                 for part in Path(rel).parts
             ):
                 continue
-            if rel.endswith((".sql", ".ddl", ".yml", ".yaml", "manifest.json")):
+            if rel.endswith((".sql", ".ddl", ".yml", ".yaml", "manifest.json")) or rel.lower().endswith("ddl.csv"):
                 file_blobs[rel] = p.read_bytes()
 
     files_meta: dict[str, tuple[str, str, int]] = {}
@@ -1461,6 +1479,44 @@ def extract_workspace(
         loc = raw_bytes.count(b"\n") + (1 if raw_bytes and not raw_bytes.endswith(b"\n") else 0)
         ext = Path(rel).suffix.lstrip(".")
         files_meta[rel] = (sha, ext, loc)
+
+    normalized_blobs: dict[str, bytes] = {}
+    for rel, raw_bytes in sorted(file_blobs.items()):
+        if rel.lower().endswith("ddl.csv"):
+            try:
+                csv_text = raw_bytes.decode("utf-8", errors="replace")
+                reader = csv.DictReader(io.StringIO(csv_text))
+                ddl_chunks: list[str] = []
+                parts = [pt for pt in Path(rel).parts[:-1] if pt]
+                prefix = ".".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else root.name)
+                for row in reader:
+                    stmt = str(row.get("DDL") or row.get("ddl") or "").strip()
+                    if not stmt:
+                        continue
+
+                    def _qualify_hdr(m: re.Match[str], _pfx: str = prefix) -> str:
+                        kw = m.group(1)
+                        tname = m.group(2).strip().strip('"`\'')
+                        if "." in tname:
+                            return m.group(0)
+                        return f"{kw} {_pfx}.{tname} ("
+
+                    stmt = re.sub(
+                        r"\b(CREATE\s+(?:OR\s+REPLACE\s+)?(?:TRANSIENT\s+|TEMPORARY\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s+([A-Za-z0-9_.\"'`]+)\s*\(",
+                        _qualify_hdr,
+                        stmt,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                    ddl_chunks.append(stmt if stmt.endswith(";") else f"{stmt};")
+                if ddl_chunks:
+                    synthetic_rel = rel[:-4] + ".ddl"
+                    normalized_blobs[synthetic_rel] = "\n\n".join(ddl_chunks).encode("utf-8")
+            except Exception:
+                pass
+        else:
+            normalized_blobs[rel] = raw_bytes
+    file_blobs = normalized_blobs
 
     project_name = "dbt_warehouse"
     if "dbt_project.yml" in file_blobs:

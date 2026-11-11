@@ -85,7 +85,7 @@ def _strip_sql_comments(sql_text: str) -> str:
 
 
 def _normalize_predicate_ast(pred_text: str) -> str:
-    """Canonicalize a SQL predicate via SQLGlot AST (unifying != and <>, stripping table qualifiers, lowercasing)."""
+    """Canonicalize a SQL predicate via SQLGlot AST (unifying != and <>, stripping table qualifiers, lowercasing identifiers while preserving string literal case)."""
     cleaned = _strip_sql_comments(pred_text).strip()
     if not cleaned:
         return ""
@@ -93,11 +93,56 @@ def _normalize_predicate_ast(pred_text: str) -> str:
         ast = sqlglot.parse_one(cleaned, read="snowflake")
         for col in ast.find_all(exp.Column):
             col.set("table", None)
-        return " ".join(ast.sql(dialect="snowflake").lower().split())
+            if col.name:
+                col.set("this", exp.Identifier(this=col.name.lower(), quoted=False))
+        return " ".join(ast.sql(dialect="snowflake").split())
     except Exception:
         norm = re.sub(r"!=", "<>", cleaned)
         norm = re.sub(r"\b[a-zA-Z0-9_]+\.", "", norm)
-        return " ".join(norm.lower().split())
+        return " ".join(norm.split())
+
+
+def _split_top_level_and_ast(cond_node: exp.Expression) -> list[exp.Expression]:
+    """Return top-level AND conjuncts of a predicate AST (refusing to split inside OR)."""
+    if isinstance(cond_node, exp.Paren) and cond_node.this is not None:
+        return _split_top_level_and_ast(cond_node.this)
+    if isinstance(cond_node, exp.And):
+        res: list[exp.Expression] = []
+        if cond_node.this is not None:
+            res.extend(_split_top_level_and_ast(cond_node.this))
+        if cond_node.expression is not None:
+            res.extend(_split_top_level_and_ast(cond_node.expression))
+        return res
+    return [cond_node]
+
+
+def _extract_positive_case_conjuncts(expr_sql: str) -> set[str]:
+    """Extract normalized top-level AND conjuncts from positive CASE WHEN branches
+    (where the THEN branch references at least one column and is not inverted to 0/NULL).
+    """
+    out: set[str] = set()
+    try:
+        ast = sqlglot.parse_one(_strip_sql_comments(expr_sql), read="snowflake")
+    except Exception:
+        return out
+    if ast is None:
+        return out
+    for case_node in ast.find_all(exp.Case):
+        for if_node in case_node.args.get("ifs") or []:
+            if not isinstance(if_node, exp.If):
+                continue
+            when_cond = if_node.this
+            then_val = if_node.args.get("true")
+            if when_cond is None or then_val is None:
+                continue
+            # Ensure THEN branch actually references a measure column (not constant 0/NULL inverted branch)
+            if not list(then_val.find_all(exp.Column)):
+                continue
+            for conj in _split_top_level_and_ast(when_cond):
+                norm_c = _normalize_predicate_ast(conj.sql(dialect="snowflake"))
+                if norm_c:
+                    out.add(norm_c)
+    return out
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -524,25 +569,58 @@ def validate_semantic_view_ddl(
                 effective_predicates.extend(m.filters)
 
     if effective_predicates:
-        norm_mart_filters = " ".join(
+        norm_mart_filters = {
             _normalize_predicate_ast(f)
             for flist in alias_to_model_filters.values()
             for f in flist
-        )
-        # Only predicates reachable from METRICS (with their referenced FACTS inlined) or governed mart filters can discharge required_predicates
-        norm_sv_exprs = " ".join(
-            _normalize_predicate_ast(m_sql) for m_sql in resolved_metric_exprs
-        ) + " " + " ".join(
-            re.sub(r"!=", "<>", re.sub(r"\b[a-zA-Z0-9_]+\.", "", " ".join(_strip_sql_comments(m_sql).lower().split())))
-            for m_sql in resolved_metric_exprs
-        )
+            if _normalize_predicate_ast(f)
+        }
+        metric_conjunct_sets: list[tuple[set[str], set[str]]] = []
+        for m_sql in resolved_metric_exprs:
+            pos_conjs = _extract_positive_case_conjuncts(m_sql)
+            ref_a: set[str] = set()
+            try:
+                m_ast = sqlglot.parse_one(_strip_sql_comments(m_sql), read="snowflake")
+                if m_ast is not None:
+                    for col in m_ast.find_all(exp.Column):
+                        if col.table and col.table.lower() in table_aliases:
+                            ref_a.add(col.table.lower())
+            except Exception:
+                pass
+            if not ref_a and len(table_aliases) == 1:
+                ref_a = set(table_aliases.keys())
+            metric_conjunct_sets.append((pos_conjs, ref_a))
 
         for req_pred in effective_predicates:
             cleaned_req = _strip_sql_comments(req_pred)
             conjuncts = [c.strip() for c in re.split(r"\bAND\b", cleaned_req, flags=re.IGNORECASE) if c.strip()]
             for conj in conjuncts:
                 norm_conj = _normalize_predicate_ast(conj)
-                if norm_conj and norm_conj not in norm_mart_filters and norm_conj not in norm_sv_exprs:
+                if not norm_conj or norm_conj in norm_mart_filters:
+                    continue
+                req_cols: set[str] = set()
+                try:
+                    c_ast = sqlglot.parse_one(conj, read="snowflake")
+                    if c_ast is not None:
+                        req_cols = {col.name.lower() for col in c_ast.find_all(exp.Column) if col.name}
+                except Exception:
+                    req_cols = set()
+
+                # Identify which metrics touch a table owning req_cols (directly)
+                applicable_metrics = [
+                    pos_set
+                    for pos_set, ref_a in metric_conjunct_sets
+                    if not req_cols
+                    or any(req_cols.issubset(alias_to_store_cols.get(a, set())) for a in ref_a)
+                ]
+                if not applicable_metrics:
+                    applicable_metrics = [pos_set for pos_set, _ in metric_conjunct_sets]
+
+                any_enforced = any(norm_conj in pos_set for pos_set, _ in metric_conjunct_sets)
+                all_applicable_enforced = bool(applicable_metrics) and all(
+                    norm_conj in pos_set for pos_set in applicable_metrics
+                )
+                if not (any_enforced and all_applicable_enforced):
                     _add_diag(
                         "SV_DROPPED_ELIGIBILITY_FILTER",
                         "error",

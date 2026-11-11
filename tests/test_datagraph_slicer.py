@@ -1242,6 +1242,125 @@ def test_rrsi_workstream_c_zero_contamination_four_arm_prompts(tmp_path: Path) -
             assert "REFERENCES" not in bundles[0]["task_prompt"]
 
 
+def test_codex_astra_readiness_audit_probes(tmp_path: Path) -> None:
+    """Verify all 8 adversarial probes from Codex Astra's real-world readiness audit."""
+    import sys
+    import yaml
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from benchmarks.run_migration_suite_bench import (
+        MIGRATION_TASKS,
+        _compare_result_bags,
+        _init_duckdb_sentinel,
+        _prepare_task_workspace,
+        grade_migration_submission,
+    )
+    from datagraph_slicer.flow import _assess_join_fan_out_risk
+    from datagraph_slicer.ingestor import is_ast_pii_masked
+    from datagraph_slicer.slicer import _induce_relation_context
+    from datagraph_slicer.validator import validate_semantic_view_ddl
+
+    # 1. KMB fallback (k > 8 terminals) induces intermediate HUB & edges; unknown terminal sets complete=False
+    ws_rel = tmp_path / "ws_rel"
+    ws_rel.mkdir()
+    ddl_lines = ["CREATE TABLE HUB (id INT PRIMARY KEY);"]
+    for i in range(9):
+        ddl_lines.append(f"CREATE TABLE LEAF{i} (id INT PRIMARY KEY, hub_id INT, FOREIGN KEY (hub_id) REFERENCES HUB(id));")
+    (ws_rel / "schema.ddl").write_text("\n".join(ddl_lines), encoding="utf-8")
+    with DataGraphStore(tmp_path / "rel.sqlite") as store_rel:
+        store_rel.sync(ws_rel)
+        ctx = _induce_relation_context(store_rel, {f"LEAF{i}" for i in range(9)}, include_connected_legacy_views=False)
+        assert ctx.algorithm == "kmb" and ctx.complete is True
+        assert "model:HUB" in ctx.relation_ids
+        assert len(ctx.connector_edge_ids) == 9
+        unknown = _induce_relation_context(store_rel, {"LEAF0", "MISSING"}, include_connected_legacy_views=False)
+        assert unknown.complete is False
+
+    # 2. _compare_result_bags checks column names, column types, and DuckDB enable_external_access=false
+    con = _init_duckdb_sentinel()
+    try:
+        ext_access = con.execute("SELECT current_setting('enable_external_access')").fetchone()[0]
+        assert ext_access is False
+        assert _compare_result_bags(con, "SELECT 1 AS expected_name", "SELECT 1 AS other_name")[0] is False
+        assert _compare_result_bags(con, "SELECT 1 AS v", "SELECT '1' AS v")[0] is False
+        assert _compare_result_bags(con, "SELECT NULL AS v", "SELECT NULL AS v")[0] is True
+    finally:
+        con.close()
+
+    # 3. M01 missing DIMENSIONS, M06 HAVING SUM spoof, M06 invalid extra VQ, and M06 multi-statement write
+    m01 = next(t for t in MIGRATION_TASKS if t["id"].startswith("M01"))
+    ws01 = tmp_path / "m01_dim"
+    ws01.mkdir()
+    with _prepare_task_workspace(ws01, m01) as store01:
+        no_dims = m01["gold_sql"].replace("  DIMENSIONS (\n    da.segment AS da.segment\n  )\n", "")
+        r01 = grade_migration_submission(store01, m01, no_dims)
+        assert r01["passed"] is False
+
+    m06 = next(t for t in MIGRATION_TASKS if t["id"].startswith("M06"))
+    ws06 = tmp_path / "m06_audit"
+    ws06.mkdir()
+    with _prepare_task_workspace(ws06, m06) as store06:
+        doc1 = yaml.safe_load(m06["gold_yaml"])
+        doc1["verified_queries"][0]["sql"] = (
+            "SELECT CAST(0.96 AS DOUBLE) AS net_revenue_retention FROM MARTS.FACT_RETENTION_COHORTS HAVING SUM(starting_arr_usd)>=0"
+        )
+        assert grade_migration_submission(store06, m06, yaml.safe_dump(doc1, sort_keys=False))["passed"] is False
+
+        doc2 = yaml.safe_load(m06["gold_yaml"])
+        doc2["verified_queries"].append({"name": "invalid_extra", "question": "invalid", "sql": "SELECT FROM"})
+        assert grade_migration_submission(store06, m06, yaml.safe_dump(doc2, sort_keys=False))["passed"] is False
+
+        doc3 = yaml.safe_load(m06["gold_yaml"])
+        doc3["verified_queries"][0]["sql"] = (
+            "SELECT SUM(starting_arr_usd) AS check_value FROM MARTS.FACT_RETENTION_COHORTS; "
+            "CREATE TABLE audit_write_marker AS SELECT 1 AS n; "
+            "SELECT CAST(0.96 AS DOUBLE) AS net_revenue_retention"
+        )
+        res3 = grade_migration_submission(store06, m06, yaml.safe_dump(doc3, sort_keys=False))
+        assert res3["passed"] is False
+        assert any(i["code"] == "SV_INVALID_VERIFIED_QUERY_STATEMENT" for i in res3["issues"])
+
+    # 4. Semantic View predicate bypasses (OR TRUE, inverted branches, literal case, two metrics one unfiltered)
+    ws_sv = tmp_path / "ws_sv"
+    ws_sv.mkdir()
+    (ws_sv / "schema.ddl").write_text(
+        "CREATE TABLE ANALYTICS.MARTS.ORDERS (order_id INT PRIMARY KEY, order_status VARCHAR, amount DECIMAL(10,2));",
+        encoding="utf-8",
+    )
+    with DataGraphStore(tmp_path / "sv.sqlite") as store_sv:
+        store_sv.sync(ws_sv)
+        for bad_expr in (
+            "CASE WHEN o.order_status = 'COMPLETED' OR TRUE THEN o.amount ELSE 0 END",
+            "CASE WHEN o.order_status = 'COMPLETED' THEN 0 ELSE o.amount END",
+            "CASE WHEN o.order_status = 'completed' THEN o.amount ELSE 0 END",
+        ):
+            sql = f"CREATE OR REPLACE SEMANTIC VIEW SV_X TABLES (o AS ANALYTICS.MARTS.ORDERS PRIMARY KEY (order_id)) FACTS (o.f AS {bad_expr}) METRICS (o.m AS SUM(o.f));"
+            res = validate_semantic_view_ddl(store_sv, sql, required_predicates=["order_status = 'COMPLETED'"])
+            assert res["valid"] is False
+
+        sql_two = "CREATE OR REPLACE SEMANTIC VIEW SV_X TABLES (o AS ANALYTICS.MARTS.ORDERS PRIMARY KEY (order_id)) METRICS (o.filtered AS SUM(CASE WHEN o.order_status='COMPLETED' THEN o.amount ELSE 0 END), o.raw AS SUM(o.amount));"
+        assert validate_semantic_view_ddl(store_sv, sql_two, required_predicates=["order_status = 'COMPLETED'"])["valid"] is False
+
+    # 5. PII masking whitelist & qualified policy check
+    assert is_ast_pii_masked("customer_email", "anything") is False
+    assert is_ast_pii_masked("customer_email", "GOVERNANCE.PII_EMAIL_MASK") is True
+    assert is_ast_pii_masked("mask_identity(customer_email)", "") is False
+    assert is_ast_pii_masked("SHA2(customer_email, 256)", "") is True
+
+    # 6. Composite join fan-out conjunctive equality check
+    ws_fo = tmp_path / "ws_fo"
+    ws_fo.mkdir()
+    (ws_fo / "schema.ddl").write_text("CREATE TABLE PARENT (tenant_id INT, id INT, PRIMARY KEY (tenant_id,id));", encoding="utf-8")
+    with DataGraphStore(tmp_path / "fo.sqlite") as store_fo:
+        store_fo.sync(ws_fo)
+        assert _assess_join_fan_out_risk(store_fo, "JOIN PARENT AS p ON x.tenant_id=p.tenant_id AND x.id=p.id") == "none"
+        assert _assess_join_fan_out_risk(store_fo, "JOIN PARENT AS p ON x.tenant_id=p.tenant_id AND x.id>p.id") == "possible"
+        assert _assess_join_fan_out_risk(store_fo, "JOIN PARENT AS p ON x.tenant_id=p.tenant_id OR x.id=p.id") == "possible"
+
+
+
 
 
 

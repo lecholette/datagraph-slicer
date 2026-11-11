@@ -1,0 +1,5 @@
+include README.md LICENSE NOTICE pyproject.toml
+recursive-include examples *
+recursive-include benchmarks *.py *.json
+recursive-include tests *.py
+global-exclude ._* __pycache__ *.py[cod]
