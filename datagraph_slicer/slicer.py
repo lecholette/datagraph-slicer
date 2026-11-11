@@ -419,6 +419,74 @@ def _xml_attr(val: str) -> str:
     return saxutils.quoteattr(str(val))
 
 
+def _query_semantic_view_measures(store: DataGraphStore, file_path: str) -> list[DataNode]:
+    rows = store.rows(
+        "SELECT * FROM nodes WHERE kind = 'measure' AND file_path = ? ORDER BY name",
+        (file_path,),
+    )
+    return [store._row_to_node(r) for r in rows]
+
+
+def _append_induced_bridge_slices(
+    store: DataGraphStore,
+    slices: list[dict[str, Any]],
+    seen_model_ids: set[str],
+    terminal_model_ids: list[str],
+) -> None:
+    if len(terminal_model_ids) < 2:
+        return
+    induced = _induce_relation_context(
+        store,
+        terminal_model_ids,
+        include_connected_legacy_views=False,
+    )
+    for rid in sorted(induced.relation_ids):
+        if rid not in seen_model_ids:
+            b_node = store.get_node(rid)
+            if b_node:
+                slices.append(_build_view_or_model_slice(store, b_node))
+                seen_model_ids.add(rid)
+
+
+def _collect_target_and_induced_slices(
+    store: DataGraphStore,
+    targets: list[str],
+    *,
+    include_dimensions: bool = False,
+    strict_anchors: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Resolve target anchors and induce any intermediate Steiner bridge slices."""
+    slices: list[dict[str, Any]] = []
+    seen_model_ids: set[str] = set()
+    terminal_model_ids: list[str] = []
+    for target in targets:
+        node = store.resolve_anchor(
+            target,
+            preferred_kinds=("measure", "semantic_view", "model"),
+            strict=strict_anchors,
+        )
+        if node.kind == "measure":
+            slices.append(_build_measure_slice(store, node, include_dimensions=include_dimensions))
+        elif node.kind == "semantic_view":
+            measures = _query_semantic_view_measures(store, node.file_path)
+            if measures:
+                for m_node in measures:
+                    slices.append(
+                        _build_measure_slice(store, m_node, include_dimensions=include_dimensions)
+                    )
+            else:
+                slices.append(_build_view_or_model_slice(store, node))
+                seen_model_ids.add(node.node_id)
+        else:
+            slices.append(_build_view_or_model_slice(store, node))
+            seen_model_ids.add(node.node_id)
+            terminal_model_ids.append(node.node_id)
+
+    target_slice_count = len(slices)
+    _append_induced_bridge_slices(store, slices, seen_model_ids, terminal_model_ids)
+    return slices, target_slice_count
+
+
 def slice_semantic_context(
     store: DataGraphStore,
     targets: list[str],
@@ -434,50 +502,12 @@ def slice_semantic_context(
         raise InvalidBudgetError("max_tokens must be a positive integer")
 
     with store.read_snapshot(check_freshness=check_freshness):
-        slices: list[dict[str, Any]] = []
-        seen_model_ids: set[str] = set()
-        terminal_model_ids: list[str] = []
-        for target in targets:
-            node = store.resolve_anchor(
-                target,
-                preferred_kinds=("measure", "semantic_view", "model"),
-                strict=strict_anchors,
-            )
-            if node.kind == "measure":
-                slices.append(_build_measure_slice(store, node, include_dimensions=include_dimensions))
-            elif node.kind == "semantic_view":
-                measures = store.rows(
-                    "SELECT * FROM nodes WHERE kind = 'measure' AND file_path = ? ORDER BY name",
-                    (node.file_path,),
-                )
-                if measures:
-                    for m_row in measures:
-                        m_node = store._row_to_node(m_row)
-                        slices.append(
-                            _build_measure_slice(store, m_node, include_dimensions=include_dimensions)
-                        )
-                else:
-                    slices.append(_build_view_or_model_slice(store, node))
-                    seen_model_ids.add(node.node_id)
-            else:
-                slices.append(_build_view_or_model_slice(store, node))
-                seen_model_ids.add(node.node_id)
-                terminal_model_ids.append(node.node_id)
-
-        target_slice_count = len(slices)
-        # Induce intermediate FK/DEPENDS_ON bridge relations when slicing multiple models
-        if len(terminal_model_ids) >= 2:
-            induced = _induce_relation_context(
-                store,
-                terminal_model_ids,
-                include_connected_legacy_views=False,
-            )
-            for rid in sorted(induced.relation_ids):
-                if rid not in seen_model_ids:
-                    b_node = store.get_node(rid)
-                    if b_node:
-                        slices.append(_build_view_or_model_slice(store, b_node))
-                        seen_model_ids.add(rid)
+        slices, target_slice_count = _collect_target_and_induced_slices(
+            store,
+            targets,
+            include_dimensions=include_dimensions,
+            strict_anchors=strict_anchors,
+        )
 
         primary = slices[0] if len(slices) == 1 else {"slices": slices, "metric": ",".join(targets)}
         rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)

@@ -1106,16 +1106,38 @@ def _compare_result_bags(
     return True, "OK (multiset bag equivalent)"
 
 
-def _lower_multi_fact_semantic_view_to_duckdb() -> str:
+def _lower_multi_fact_semantic_view_to_duckdb(ddl_text: str | None = None) -> str:
     """Return the grain-preserving CTE lowering for multi-fact semantic view execution
     on `audit_sentinel` (preventing 1:N join fanout across sibling fact tables).
+    When `ddl_text` is provided, extracts the candidate's FACTS and METRICS formulas dynamically.
     """
-    return """
+    order_agg = "SUM(CASE WHEN o.order_status = 'COMPLETED' THEN o.order_amount_usd ELSE 0 END)"
+    fee_agg = "SUM(CASE WHEN pa.attempt_status = 'CAPTURED' THEN pa.processor_fee_usd ELSE 0 END)"
+    if ddl_text:
+        v_node, child_nodes, _ = parse_semantic_view_sql(ddl_text, "<candidate>")
+        if v_node is not None:
+            facts_map = {
+                f"{f.get('alias', '')}.{f.get('name', '')}".lower(): str(f.get("expr", ""))
+                for f in v_node.metadata.get("facts", [])
+            }
+            for cn in child_nodes:
+                if cn.kind != "measure":
+                    continue
+                inlined = cn.formula
+                for fk, fexpr in facts_map.items():
+                    inlined = re.sub(rf"\b{re.escape(fk)}\b", f"({fexpr})", inlined, flags=re.IGNORECASE)
+                low_inlined = inlined.lower()
+                if "order_amount_usd" in low_inlined:
+                    order_agg = inlined
+                elif "processor_fee_usd" in low_inlined:
+                    fee_agg = inlined
+
+    return f"""
     WITH orders_by_account AS (
         SELECT
             o.tenant_id,
             o.account_id,
-            SUM(CASE WHEN o.order_status = 'COMPLETED' THEN o.order_amount_usd ELSE 0 END) AS gross_order_usd
+            {order_agg} AS gross_order_usd
         FROM audit_sentinel.FACT_ORDERS AS o
         GROUP BY o.tenant_id, o.account_id
     ),
@@ -1123,7 +1145,7 @@ def _lower_multi_fact_semantic_view_to_duckdb() -> str:
         SELECT
             o.tenant_id,
             o.account_id,
-            SUM(CASE WHEN pa.attempt_status = 'CAPTURED' THEN pa.processor_fee_usd ELSE 0 END) AS captured_fee_usd
+            {fee_agg} AS captured_fee_usd
         FROM audit_sentinel.FACT_PAYMENT_ATTEMPTS AS pa
         INNER JOIN audit_sentinel.FACT_ORDERS AS o
             ON pa.tenant_id = o.tenant_id AND pa.order_id = o.order_id
@@ -1209,10 +1231,13 @@ def grade_migration_submission(
                             if (tbl.name or "").lower() == "fact_retention_cohorts":
                                 has_real_table = True
                         select_nodes = [vq_ast] if isinstance(vq_ast, exp.Select) else list(vq_ast.find_all(exp.Select))
+                        sum_col_indices: set[int] = set()
                         for sel_node in select_nodes:
-                            for proj in sel_node.expressions:
+                            for idx_p, proj in enumerate(sel_node.expressions):
                                 if list(proj.find_all(exp.Sum)):
                                     has_real_sum = True
+                                    if sel_node is vq_ast:
+                                        sum_col_indices.add(idx_p)
                     except SqlglotError as parse_exc:
                         issues.append(
                             {
@@ -1235,7 +1260,7 @@ def grade_migration_submission(
                     any_real_vq = True
                     # Strip ANALYTICS. database qualifier for DuckDB execution
                     duck_sql = re.sub(r"\bANALYTICS\.", "", q_uncommented, flags=re.IGNORECASE)
-                    candidate_sqls = [duck_sql]
+                    candidate_sqls: list[tuple[str, set[int] | None]] = [(duck_sql, sum_col_indices or None)]
                     # Also test ungrouped aggregate projection if the VQ groups by account_id/account_name
                     if vq_ast is not None and isinstance(vq_ast, exp.Select) and vq_ast.args.get("group"):
                         ungrouped_ast = vq_ast.copy()
@@ -1243,7 +1268,7 @@ def grade_migration_submission(
                         ungrouped_ast.set("order", None)
                         agg_exprs = [
                             proj for proj in ungrouped_ast.expressions
-                            if list(proj.find_all(exp.AggFunc))
+                            if list(proj.find_all(exp.Sum))
                         ]
                         if agg_exprs:
                             ungrouped_ast.set("expressions", agg_exprs)
@@ -1253,28 +1278,42 @@ def grade_migration_submission(
                                 ungrouped_ast.sql(dialect="duckdb"),
                                 flags=re.IGNORECASE,
                             )
-                            candidate_sqls.append(ug_sql)
+                            candidate_sqls.append((ug_sql, None))
 
-                    for cand_sql in candidate_sqls:
+                    vq_entry_executed = False
+                    last_exec_err = ""
+                    for cand_sql, valid_indices in candidate_sqls:
                         try:
                             rows = con.execute(cand_sql).fetchall()
                             last_rows = rows
+                            vq_entry_executed = True
                         except duckdb.Error as exec_exc:
+                            last_exec_err = str(exec_exc)
                             issues.append(
                                 {
                                     "code": "SV_VQ_CANDIDATE_FALLBACK",
                                     "severity": "warning",
-                                    "message": str(exec_exc),
+                                    "message": last_exec_err,
                                 }
                             )
                             continue
                         for r in rows:
-                            for cell in r:
+                            for idx_c, cell in enumerate(r):
+                                if valid_indices is not None and idx_c not in valid_indices:
+                                    continue
                                 if isinstance(cell, (int, float)) and (
                                     abs(float(cell) - 0.96) < 1e-3 or abs(float(cell) - 96.0) < 1e-1
                                 ):
                                     vq_ok = True
                                     vq_val = 0.96
+                    if not vq_entry_executed:
+                        issues.append(
+                            {
+                                "code": "SV_VQ_EXECUTION_ERROR",
+                                "severity": "error",
+                                "message": f"Verified query failed DuckDB execution: {last_exec_err}",
+                            }
+                        )
                 if not any_real_vq and not any(i["code"] == "SV_TRIVIAL_VERIFIED_QUERY" for i in issues):
                     issues.append(
                         {
@@ -1604,20 +1643,29 @@ def run_four_arm_ablation(models: list[str], arms: list[int], output_path: Path)
                     first_pass = grade1["passed"]
                     repaired_pass = first_pass
                     final_grade = grade1
+                    final_cand = resp_text
 
                     if arm == 3 and not first_pass:
                         err_summary = "\n".join(
-                            f"- [{i['code']}] {i['message']}" for i in grade1["issues"]
+                            f"- [{i['code']}] "
+                            + (
+                                "Execution result did not match expected sentinel output (check join keys, fan-out, and eligibility filters)."
+                                if i["code"] in {"SV_SENTINEL_EXECUTION_FAILURE", "SV_SENTINEL_MISMATCH"}
+                                else str(i["message"])
+                            )
+                            for i in grade1["issues"]
                         )
                         out_lang = "YAML" if task["kind"] == "cortex_yaml" else "SQL"
                         repair_prompt = (
                             f"{bundle['full_prompt']}\n\n"
+                            f"### Prior Candidate Draft\n```\n{resp_text}\n```\n\n"
                             f"### `datagraph-slicer validate` Compiler Diagnostics on Prior Draft\n"
                             f"{err_summary}\n\n"
                             f"Fix every diagnostic above and return ONLY the corrected {out_lang}."
                         )
                         resp_text2, elapsed2 = call_model_cli(model, repair_prompt)
                         elapsed += elapsed2
+                        final_cand = resp_text2
                         final_grade = grade_migration_submission(store, task, resp_text2)
                         repaired_pass = final_grade["passed"]
 
@@ -1634,6 +1682,8 @@ def run_four_arm_ablation(models: list[str], arms: list[int], output_path: Path)
                         "elapsed_s": round(elapsed, 2),
                         "first_pass_issues": [i["code"] for i in grade1["issues"]],
                         "final_issues": [i["code"] for i in final_grade["issues"]],
+                        "first_pass_candidate": resp_text,
+                        "final_candidate": final_cand,
                     }
                     model_res[arm_key].append(rec)
                     print(
