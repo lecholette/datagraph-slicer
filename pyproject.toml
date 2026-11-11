@@ -17,7 +17,7 @@ dependencies = [
 authors = [{name = "Chris Cholette"}]
 license-files = ["LICENSE", "NOTICE"]
 classifiers = [
-    "License :: Other/Proprietary License",
+    "Private :: Do Not Upload",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
