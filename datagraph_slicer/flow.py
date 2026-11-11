@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """Column-level lineage & Root-Cause Analysis (RCA) flow engine across dbt CTEs, marts, and Semantic Views."""
 
 from __future__ import annotations

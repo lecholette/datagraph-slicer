@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 #!/usr/bin/env python3
 """Multi-Model A/B Benchmark Runner for datagraph-slicer.
 

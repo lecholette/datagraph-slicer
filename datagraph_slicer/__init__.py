@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """datagraph-slicer: Static data warehouse, dbt, and Snowflake Semantic View graph slicer."""
 
 import sys

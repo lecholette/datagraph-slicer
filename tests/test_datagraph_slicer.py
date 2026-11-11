@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """Comprehensive test suite for datagraph-slicer (sync, slice, flow, impact, delta, map, route)."""
 
 from __future__ import annotations

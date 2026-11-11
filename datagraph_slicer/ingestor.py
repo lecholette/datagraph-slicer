@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """Multi-format static parser & global binder for dbt manifests, SQL ASTs (sqlglot), schema/exposure YAMLs, Cortex Analyst YAMLs, and Snowflake Semantic Views."""
 
 from __future__ import annotations

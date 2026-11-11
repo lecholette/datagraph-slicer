@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 #!/usr/bin/env python3
 """Track 3: End-to-End MySQL -> dbt -> Snowflake Semantic View -> Cortex Analyst Migration Benchmark.
 

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """Hardest Enterprise Data Benchmarks Suite for datagraph-slicer (Zero-Contamination Protocol).
 
 Evaluates Baseline (Raw Enterprise Multi-Table Schema / Full dbt Repo Context) vs.

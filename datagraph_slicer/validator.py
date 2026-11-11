@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """Offline Snowflake Semantic View Compiler-Rule Validator, Cortex YAML Metadata Scanner, and Migration Slice Builder."""
 
 from __future__ import annotations

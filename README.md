@@ -115,3 +115,11 @@ datagraph-slicer validate --db /tmp/warehouse.sqlite --semantic-view models/sema
 datagraph-slicer validate --db /tmp/warehouse.sqlite --cortex-yaml models/semantic_views/cortex_finance_model.yaml
 ```
 Deterministically checks `CREATE SEMANTIC VIEW` DDL and Cortex Analyst YAML against compiler and governance invariants (`SV_INVALID_TOP_LEVEL_WHERE`, `SV_INCOMPLETE_COMPOSITE_KEY`, `SV_SELF_REFERENTIAL_RELATIONSHIP`, `SV_RELATIONSHIP_CYCLE`, `SV_UNKNOWN_COLUMN`, `SV_NON_ADDITIVE_RATIO_AVERAGING`, `SV_DROPPED_ELIGIBILITY_FILTER`, `SV_METADATA_PII_LEAK`).
+
+## License
+
+Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+
+Distributed selectively under the **Authorized Recipient License** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). No redistribution, sublicensing, or external publication is permitted without prior written permission from Chris Cholette.
+
+

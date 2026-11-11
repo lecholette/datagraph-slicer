@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """CLI entrypoint for datagraph-slicer: sync, slice, flow, impact, delta, map, and route."""
 
 from __future__ import annotations

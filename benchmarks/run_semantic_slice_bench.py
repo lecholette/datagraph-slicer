@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 #!/usr/bin/env python3
 """Track 2 Benchmark: Semantic Layer & Bounded Context Slicing (`full_catalog` vs. `datagraph_slice`).
 

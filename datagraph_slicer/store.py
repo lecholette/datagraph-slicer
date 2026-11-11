@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """SQLite storage, incremental SHA-256 sync, snapshot freshness checking, git revision indexing, and anchor resolution for datagraph-slicer."""
 
 from __future__ import annotations

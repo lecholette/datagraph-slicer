@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """Shared CLI runner and isolated DuckDB multiset grader utilities for datagraph-slicer benchmarks."""
 
 from __future__ import annotations

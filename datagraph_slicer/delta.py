@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """Static base-vs-head DataGraph delta engine: metric drift, grain changes, dropped filters, PII exposure, cycles, and layer violations."""
 
 from __future__ import annotations

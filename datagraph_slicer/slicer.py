@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 """Token-budgeted semantic slicer, PageRank warehouse map, and <25ms prompt router for datagraph-slicer."""
 
 from __future__ import annotations
