@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 from . import __version__
+from .catalog import load_schema_catalog, validate_target_identifier
 from .delta import compute_data_delta
 from .flow import trace_flow
 from .impact import compute_impact
@@ -130,6 +131,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--cortex-yaml", action="append", default=[], help="Cortex Analyst .yaml file to validate")
     p_val.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
     p_val.add_argument("--require-predicate", action="append", default=[], help="Required row-eligibility predicate")
+    p_val.add_argument("--schema-catalog", default=None, help="Explicit point-in-time physical column catalog (JSON)")
+    p_val.add_argument("--target-database", default=None, help="Database for symbolic dbt AI asset target")
+    p_val.add_argument("--target-schema", default=None, help="Schema for symbolic dbt AI asset target")
+    p_val.add_argument("--allow-stale-catalog", action="store_true", help="Explicitly use a catalog over 24 hours old")
     p_val.add_argument("--format", choices=("json", "markdown"), default="markdown")
 
     # 9. scaffold
@@ -312,6 +317,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "validate":
             db_path = _resolve_db_path(args.db)
+            if bool(args.target_database) != bool(args.target_schema):
+                raise DataGraphError("--target-database and --target-schema must be provided together")
+            if args.allow_stale_catalog and not args.schema_catalog:
+                raise DataGraphError("--allow-stale-catalog requires --schema-catalog")
+            catalog = load_schema_catalog(args.schema_catalog, allow_stale=args.allow_stale_catalog) if args.schema_catalog else None
+            target_db = validate_target_identifier(args.target_database) if args.target_database else None
+            target_schema = validate_target_identifier(args.target_schema) if args.target_schema else None
             target_files = [*args.files, *args.semantic_view, *args.cortex_yaml]
             if not target_files:
                 raise DataGraphError("validate requires at least one Semantic View .sql or Cortex .yaml file")
@@ -331,6 +343,9 @@ def main(argv: list[str] | None = None) -> int:
                             raw_text,
                             file_path=fpath,
                             required_predicates=args.require_predicate or None,
+                            schema_catalog=catalog,
+                            target_database=target_db,
+                            target_schema=target_schema,
                         )
                     if not r["valid"]:
                         all_valid = False

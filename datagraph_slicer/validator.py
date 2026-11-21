@@ -22,6 +22,7 @@ from .ingestor import (
     classify_formula_additivity,
     is_pii_column_name,
     parse_semantic_view_sql,
+    semantic_view_statements,
 )
 from .slicer import _induce_relation_context
 from .store import DataGraphStore
@@ -249,6 +250,9 @@ def validate_semantic_view_ddl(
     *,
     file_path: str = "<inline>",
     required_predicates: list[str] | None = None,
+    schema_catalog: dict[str, Any] | None = None,
+    target_database: str | None = None,
+    target_schema: str | None = None,
 ) -> dict[str, Any]:
     """Validate a Snowflake CREATE [OR REPLACE] SEMANTIC VIEW statement against compiler rules and the DataGraphStore."""
     if isinstance(raw_sql, Path):
@@ -268,14 +272,31 @@ def validate_semantic_view_ddl(
             }
         )
 
-    if _has_illegal_top_level_where(raw_sql):
+    statements, render_mode = semantic_view_statements(raw_sql)
+    if render_mode == "opaque":
+        _add_diag("SV_OPAQUE_TEMPLATE", "error", "Template could not be statically rendered; validate compiled dbt SQL instead.")
+        return {"valid": False, "view_name": "", "diagnostics": diagnostics, "issues": diagnostics}
+    if len(statements) > 1:
+        _add_diag("SV_MULTIPLE_STATEMENTS", "error", "Multiple semantic views found; validate each compiled statement separately.")
+        return {"valid": False, "view_name": "", "diagnostics": diagnostics, "issues": diagnostics}
+    if render_mode == "rendered":
+        _add_diag("SV_STATIC_TEMPLATE", "warning", "Static template rendering uses symbolic target locations and a static target; validate compiled dbt SQL for deployment-specific results.")
+
+    if schema_catalog:
+        age_notice = " (stale; explicitly allowed)" if schema_catalog.get("stale") else ""
+        _add_diag("SV_CATALOG_SNAPSHOT", "warning", f"Physical schemas are a point-in-time snapshot from {schema_catalog['source']}, captured {schema_catalog['captured_at']}{age_notice}; this does not verify deployed definitions or future changes.")
+
+    statement = statements[0] if statements else raw_sql
+    if target_database and target_schema:
+        statement = statement.replace("__TARGET_DB__", target_database).replace("__TARGET_SCHEMA__", target_schema)
+    if _has_illegal_top_level_where(statement):
         _add_diag(
             "SV_INVALID_TOP_LEVEL_WHERE",
             "error",
             "CREATE SEMANTIC VIEW does not permit a top-level WHERE clause; enforce row eligibility in governed dbt marts or conditional CASE WHEN facts/metrics.",
         )
 
-    v_node, child_nodes, _, _ = parse_semantic_view_sql(file_path, raw_sql)
+    v_node, child_nodes, _, _ = parse_semantic_view_sql(file_path, statement)
     if v_node is None:
         _add_diag(
             "SV_SYNTAX_ERROR",
@@ -311,37 +332,89 @@ def validate_semantic_view_ddl(
 
     # Map each declared alias to its physical columns and PKs in DataGraphStore
     alias_to_store_cols: dict[str, set[str]] = {}
+    alias_to_complete: dict[str, bool] = {}
     alias_to_store_pks: dict[str, list[str]] = {}
     alias_to_model_filters: dict[str, list[str]] = {}
 
+    def known_columns(node: Any, visited: set[str] | None = None) -> set[str]:
+        """Known explicit columns plus safe single-source wildcard pass-throughs."""
+        visited = set(visited or ())
+        if node.node_id in visited:
+            return set()
+        visited.add(node.node_id)
+        cols = {str(r["name"]).lower() for r in store.rows(
+            "SELECT n.name FROM nodes n JOIN edges e ON e.target_id = n.node_id "
+            "WHERE e.source_id = ? AND e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'",
+            (node.node_id,),
+        )}
+        cols |= {str(name).lower() for name in (node.metadata.get("columns_meta") or {})}
+        wildcard_source = node.metadata.get("wildcard_source")
+        if wildcard_source:
+            upstream = store.rows(
+                "SELECT n.* FROM nodes n JOIN edges e ON e.source_id = n.node_id "
+                "WHERE e.target_id = ? AND e.kind = 'DEPENDS_ON' AND LOWER(n.name) = LOWER(?)",
+                (node.node_id, wildcard_source),
+            )
+            if len(upstream) == 1:
+                cols |= known_columns(store._row_to_node(upstream[0]), visited)
+        return cols
+
     for alias_low, t_info in table_aliases.items():
         short_tbl = str(t_info["table"])
+        qualified = str(t_info["qualified_table"]).upper()
+        catalog_cols = schema_catalog["relations"].get(qualified) if schema_catalog else None
+        if catalog_cols is not None:
+            phys_cols = {c.lower() for c in catalog_cols}
+            alias_to_store_cols[alias_low] = phys_cols
+            alias_to_complete[alias_low] = True
+            alias_to_store_pks[alias_low] = []
+            # A catalog's column list does not prove key uniqueness or filter semantics.
+            for pk_c in [c.lower() for c in t_info.get("pk_cols", [])]:
+                if pk_c not in phys_cols:
+                    _add_diag("SV_UNKNOWN_COLUMN", "error", f"Declared PRIMARY KEY column '{pk_c}' on alias '{t_info['alias']}' was not present in catalog relation '{qualified}'.")
+            continue
+        if schema_catalog:
+            _add_diag("SV_CATALOG_MISSING", "warning", f"No exact catalog entry for '{qualified}'; falling back to incomplete graph evidence where available.")
         m_rows = store.rows(
             "SELECT * FROM nodes WHERE kind IN ('model', 'source') AND LOWER(name) = LOWER(?)",
             (short_tbl,),
         )
+        if schema_catalog:
+            # Never let a same-leaf relation from another database or schema
+            # silently stand in for a catalog miss.
+            exact_rows = []
+            for row in m_rows:
+                candidate = store._row_to_node(row)
+                candidate_name = str(candidate.metadata.get("qualified_relation") or candidate.qualified_name).upper()
+                if target_database and target_schema:
+                    candidate_name = candidate_name.replace("__TARGET_DB__", target_database).replace("__TARGET_SCHEMA__", target_schema)
+                if candidate_name == qualified:
+                    exact_rows.append(row)
+            m_rows = exact_rows
+        if len(m_rows) > 1:
+            _add_diag("SV_AMBIGUOUS_TABLE", "error", f"Multiple indexed relations match '{qualified}'; supply an exact catalog entry.")
+            alias_to_store_cols[alias_low] = set()
+            alias_to_complete[alias_low] = False
+            alias_to_store_pks[alias_low] = []
+            continue
         if not m_rows:
             _add_diag(
                 "SV_UNKNOWN_TABLE",
                 "error",
-                f"Logical table alias '{t_info['alias']}' references physical table '{ t_info['qualified_table'] }' which does not exist in the indexed warehouse.",
+                f"Logical table alias '{t_info['alias']}' references '{t_info['qualified_table']}', which was not found in the indexed warehouse; existence and columns cannot be verified.",
             )
             alias_to_store_cols[alias_low] = set()
+            alias_to_complete[alias_low] = False
             alias_to_store_pks[alias_low] = []
             continue
 
         m_node = store._row_to_node(m_rows[0])
-        col_rows = store.rows(
-            """
-            SELECT n.name
-            FROM nodes n
-            JOIN edges e ON e.target_id = n.node_id
-            WHERE e.source_id = ? AND e.kind IN ('HAS_COLUMN', 'PROJECTS_COLUMN') AND n.kind = 'column'
-            """,
-            (m_node.node_id,),
-        )
-        phys_cols = {str(r["name"]).lower() for r in col_rows}
+        phys_cols = known_columns(m_node)
         alias_to_store_cols[alias_low] = phys_cols
+        is_complete = bool(phys_cols) and m_node.metadata.get("schema_complete", False)
+        alias_to_complete[alias_low] = bool(is_complete)
+        if not is_complete:
+            _add_diag("SV_INCOMPLETE_COLUMNS", "warning", f"Indexed relation '{short_tbl}' has an incomplete or unresolved schema; known columns can be checked, but missing columns cannot be ruled out. Validate against a complete compiled schema.")
 
         store_pk_str = m_node.primary_key or m_node.grain or ""
         store_pks = [c.strip().lower() for c in store_pk_str.split(",") if c.strip()]
@@ -351,7 +424,7 @@ def validate_semantic_view_ddl(
         # Verify declared PRIMARY KEY columns exist on physical table and match composite key if table has one
         decl_pks = [c.lower() for c in t_info.get("pk_cols", [])]
         for pk_c in decl_pks:
-            if phys_cols and pk_c not in phys_cols:
+            if is_complete and pk_c not in phys_cols:
                 _add_diag(
                     "SV_UNKNOWN_COLUMN",
                     "error",
@@ -437,7 +510,7 @@ def validate_semantic_view_ddl(
         # Check FK columns exist on child
         c_phys = alias_to_store_cols.get(c_alias, set())
         for fc in fk_cols:
-            if c_phys and fc not in c_phys:
+            if alias_to_complete.get(c_alias) and fc not in c_phys:
                 _add_diag(
                     "SV_UNKNOWN_COLUMN",
                     "error",
@@ -513,7 +586,7 @@ def validate_semantic_view_ddl(
                     )
                     continue
                 valid_cols = alias_to_store_cols.get(t_qual, set()) | logical_facts_by_alias.get(t_qual, set())
-                if valid_cols and c_name not in valid_cols:
+                if alias_to_complete.get(t_qual) and c_name not in valid_cols:
                     _add_diag(
                         "SV_UNKNOWN_COLUMN",
                         "error",
@@ -523,7 +596,7 @@ def validate_semantic_view_ddl(
                 all_valid = set()
                 for a_k in table_aliases:
                     all_valid |= alias_to_store_cols.get(a_k, set()) | logical_facts_by_alias.get(a_k, set())
-                if all_valid and c_name not in all_valid:
+                if all_valid and all(alias_to_complete.get(a) for a in table_aliases) and c_name not in all_valid:
                     _add_diag(
                         "SV_UNKNOWN_COLUMN",
                         "error",
@@ -535,7 +608,7 @@ def validate_semantic_view_ddl(
 
     for cn in child_nodes:
         if cn.kind == "dimension":
-            _check_expr_columns("DIMENSIONS", cn.name, cn.formula)
+            _check_expr_columns("DIMENSIONS", cn.name, cn.formula, default_alias=cn.metadata.get("alias", ""))
         elif cn.kind == "measure":
             _check_expr_columns("METRICS", cn.name, cn.formula)
 

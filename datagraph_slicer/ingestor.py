@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import io
 import json
@@ -288,6 +288,7 @@ def _render_dbt_sql_sandboxed(
     sql_text: str,
     model_name: str = "this_model",
     project_vars: dict[str, Any] | None = None,
+    semantic_context: bool = False,
 ) -> tuple[str, list[str], list[tuple[str, str]], dict[str, str], str]:
     """Render dbt SQL using Jinja2 SandboxedEnvironment with regex fallback if opaque macros appear."""
     cfg: dict[str, str] = {}
@@ -318,6 +319,11 @@ def _render_dbt_sql_sandboxed(
     env = SandboxedEnvironment(undefined=StrictUndefined)
     try:
         tmpl = env.from_string(sql_text)
+        semantic_globals = ({
+            "ai_assets_location": lambda *_args, **_kwargs: ("__TARGET_DB__", "__TARGET_SCHEMA__"),
+            # Only the grant-generation macro is omitted; it does not define the view.
+            "ai_assets_grants": lambda *_args, **_kwargs: "",
+        } if semantic_context else {})
         rendered = tmpl.render(
             ref=_ref,
             source=_source,
@@ -325,7 +331,9 @@ def _render_dbt_sql_sandboxed(
             var=_var,
             is_incremental=lambda: False,
             this=model_name,
-            target={"name": "static", "schema": "public"},
+            target=({"name": "static", "schema": "__TARGET_SCHEMA__", "database": "__TARGET_DB__"}
+                    if semantic_context else {"name": "static", "schema": "public"}),
+            **semantic_globals,
         )
         return rendered.strip(), refs, sources, cfg, "rendered"
     except (TemplateError, ValueError, TypeError):
@@ -719,6 +727,14 @@ def parse_sql_model_ast(
     limit_invariants = _detect_nondeterministic_limit_invariants(parsed, model_name, pk)
     meta_out = dict(schema_meta or {})
     meta_out["ingest_mode"] = ingest_mode
+    # A fallback render or wildcard can yield useful columns, but not a complete schema.
+    selects = list(parsed.find_all(exp.Select)) if parsed is not None else []
+    meta_out["schema_complete"] = bool(selects) and ingest_mode == "rendered" and all(
+        not isinstance(p, exp.Star)
+        and not (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+        and bool(p.alias_or_name)
+        for select in selects for p in select.expressions
+    )
     meta_out["grain_source"] = grain_source
     meta_out["fp_rows"] = model_fp_rows
     meta_out["norm_filters"] = norm_all_preds
@@ -830,12 +846,103 @@ def _extract_balanced_block(text: str, keyword: str) -> str:
     return text[start:]
 
 
+def _sql_code_mask(text: str) -> str:
+    """Mask comments and quoted strings, preserving positions and statement delimiters."""
+    out = list(text)
+    i = 0
+    state = "code"
+    while i < len(text):
+        ch = text[i]
+        pair = text[i:i + 2]
+        if state == "code":
+            if pair in ("--", "/*"):
+                state = "line" if pair == "--" else "block"
+                out[i:i + 2] = "  "
+                i += 2
+                continue
+            if ch == "'":
+                state = "string"
+                out[i] = " "
+        elif state == "line":
+            if ch == "\n":
+                state = "code"
+            else:
+                out[i] = " "
+        elif state == "block":
+            if pair == "*/":
+                out[i:i + 2] = "  "
+                state = "code"
+                i += 2
+                continue
+            if ch != "\n":
+                out[i] = " "
+        else:
+            out[i] = " "
+            if pair == "''":
+                out[i:i + 2] = "  "
+                i += 2
+                continue
+            if ch == "'":
+                state = "code"
+        i += 1
+    return "".join(out)
+
+
+def semantic_view_statements(raw_sql: str) -> tuple[list[str], str]:
+    """Extract real semantic statements, rendering supported dbt templates conservatively.
+
+    Symbolic target locations are not deployment resolution. Opaque Jinja is not
+    guessed: callers must report it rather than indexing fabricated identifiers.
+    """
+    templated = "{{" in raw_sql or "{%" in raw_sql
+    if templated:
+        rendered, _, _, _, mode = _render_dbt_sql_sandboxed(raw_sql, semantic_context=True)
+        if mode != "rendered":
+            return [], "opaque"
+    else:
+        rendered, mode = raw_sql, "literal"
+    mask = _sql_code_mask(rendered)
+    statements = []
+    for match in _SEMANTIC_VIEW_HEADER_RE.finditer(mask):
+        # A header in a prior statement's text or string cannot create a view.
+        end = mask.find(";", match.end())
+        statements.append(rendered[match.start():end if end >= 0 else len(rendered)])
+    return statements, mode
+
+
+def helper_view_statements(raw_sql: str) -> list[tuple[str, str]]:
+    """Extract ordinary CREATE VIEW ... AS queries in a semantic-view file.
+
+    Locations and refs are rendered with the same bounded static context as the
+    semantic view. Opaque templates are deliberately not guessed.
+    """
+    if "{{" in raw_sql or "{%" in raw_sql:
+        rendered, _, _, _, mode = _render_dbt_sql_sandboxed(raw_sql, semantic_context=True)
+        if mode != "rendered":
+            return []
+    else:
+        rendered = raw_sql
+    mask = _sql_code_mask(rendered)
+    pattern = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+([A-Za-z0-9_.]+)\s+AS\s+", re.IGNORECASE)
+    results = []
+    for match in pattern.finditer(mask):
+        end = mask.find(";", match.end())
+        results.append((match.group(1), rendered[match.end():end if end >= 0 else len(rendered)].strip()))
+    return results
+
+
 def parse_semantic_view_sql(
     rel_path: str,
     raw_sql: str,
 ) -> tuple[DataNode | None, list[DataNode], list[DataEdge], list[VerifiedQuery]]:
     """Parse a Snowflake CREATE SEMANTIC VIEW .sql file into nodes, edges, and verified queries."""
-    header_match = _SEMANTIC_VIEW_HEADER_RE.search(raw_sql)
+    original_sql = raw_sql
+    statements, _ = semantic_view_statements(raw_sql)
+    if not statements:
+        return None, [], [], []
+    # The public parser returns one view; indexing handles each statement separately.
+    raw_sql = statements[0]
+    header_match = _SEMANTIC_VIEW_HEADER_RE.search(_sql_code_mask(raw_sql))
     if not header_match:
         return None, [], [], []
 
@@ -843,7 +950,7 @@ def parse_semantic_view_sql(
     view_id = f"semantic_view:{view_name}"
 
     annotations: dict[str, list[str]] = {}
-    for k, v in _AT_ANNOTATION_RE.findall(raw_sql):
+    for k, v in _AT_ANNOTATION_RE.findall(original_sql if len(statements) == 1 else raw_sql):
         annotations.setdefault(k.lower(), []).append(v.strip())
 
     domain = (annotations.get("domain") or ["general"])[0]
@@ -899,6 +1006,11 @@ def parse_semantic_view_sql(
                 }
                 if not any(t.lower() == short_tbl.lower() for t, _ in upstream_tables):
                     upstream_tables.append((short_tbl, pk_clean))
+
+    # A multi-table semantic view has no single inferred grain. In particular,
+    # assigning the first table's key to metrics from another table is false.
+    if len(table_aliases) > 1 and not (annotations.get("grain") or []):
+        grain = ""
 
     relationships_block = _extract_balanced_block(raw_sql, "RELATIONSHIPS")
     relationships: list[dict[str, Any]] = []
@@ -991,7 +1103,7 @@ def parse_semantic_view_sql(
                 file_path=rel_path,
                 grain=grain,
                 formula=dim_expr,
-                metadata={"comment": comment, "view_name": view_name},
+                metadata={"comment": comment, "view_name": view_name, "alias": m_dim.group(1).split(".")[0] if "." in m_dim.group(1) else ""},
             )
         )
         edges.append(
@@ -1096,7 +1208,7 @@ def parse_semantic_view_sql(
             pass
 
     vqrs: list[VerifiedQuery] = []
-    for idx, v_match in enumerate(_AT_VQR_RE.finditer(raw_sql)):
+    for idx, v_match in enumerate(_AT_VQR_RE.finditer(original_sql if len(statements) == 1 else raw_sql)):
         question = v_match.group(1).strip()
         v_metric = (v_match.group(2) or "").strip()
         v_sql = v_match.group(3).strip()
@@ -1338,6 +1450,7 @@ def parse_snowflake_ddl_schema(
                 joins=tuple(join_strs),
                 metadata={
                     "ddl_table": True,
+                    "schema_complete": True,
                     "schema": schema_prefix,
                     "primary_key_columns": pk_cols,
                     "primary_keys": pk_cols,
@@ -1867,13 +1980,20 @@ def extract_workspace(
     # 3. Parse SQL & DDL files (Semantic Views + Snowflake CREATE TABLE DDLs + dbt SQL models)
     name_lookup: dict[str, str] = {}
     global_ddl_leaf_counts: dict[str, int] = {}
+    helper_leaf_counts: dict[str, int] = {}
+    ordinary_model_stems: set[str] = set()
     for rel, raw_bytes in sorted(file_blobs.items()):
         is_ddl_csv = rel in ddl_csv_sql_map
         if not (rel.endswith((".sql", ".ddl")) or is_ddl_csv):
             continue
         raw_sql_scan = ddl_csv_sql_map[rel] if is_ddl_csv else raw_bytes.decode("utf-8", errors="replace")
-        if _SEMANTIC_VIEW_HEADER_RE.search(raw_sql_scan):
+        if re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?SEMANTIC\s+VIEW\b", _sql_code_mask(raw_sql_scan), re.IGNORECASE):
+            for full_name, _ in helper_view_statements(raw_sql_scan):
+                leaf = full_name.split(".")[-1].lower()
+                helper_leaf_counts[leaf] = helper_leaf_counts.get(leaf, 0) + 1
             continue
+        if rel.endswith(".sql"):
+            ordinary_model_stems.add(Path(rel).stem.lower())
         if is_ddl_csv or rel.endswith(".ddl") or (
             _CREATE_TABLE_HEADER_RE.search(raw_sql_scan)
             and not re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+[A-Za-z0-9_.]+\s+AS\b", raw_sql_scan, re.IGNORECASE)
@@ -1888,15 +2008,69 @@ def extract_workspace(
         if not (rel.endswith((".sql", ".ddl")) or is_ddl_csv):
             continue
         raw_sql = ddl_csv_sql_map[rel] if is_ddl_csv else raw_bytes.decode("utf-8", errors="replace")
-        if _SEMANTIC_VIEW_HEADER_RE.search(raw_sql):
-            v_node, child_nodes, v_edges, vqrs = parse_semantic_view_sql(rel, raw_sql)
-            if v_node is not None:
-                nodes[v_node.node_id] = v_node
-                name_lookup[v_node.name.lower()] = v_node.node_id
-                for cn in child_nodes:
-                    nodes[cn.node_id] = cn
-                edges.extend(v_edges)
-                verified_queries.extend(vqrs)
+        if re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?SEMANTIC\s+VIEW\b", _sql_code_mask(raw_sql), re.IGNORECASE):
+            statements, mode = semantic_view_statements(raw_sql)
+            if mode == "opaque":
+                diagnostics.append(Diagnostic("SV_OPAQUE_TEMPLATE", rel, "", "Semantic view template could not be statically rendered; view was not indexed."))
+            for full_name, query in helper_view_statements(raw_sql):
+                leaf = full_name.split(".")[-1]
+                if (helper_leaf_counts.get(leaf.lower(), 0) != 1
+                    or leaf.lower() in ordinary_model_stems
+                    or leaf.lower() in global_ddl_leaf_counts
+                    or any(n.kind in ("model", "source") and n.name.lower() == leaf.lower() for n in nodes.values())):
+                    diagnostics.append(Diagnostic("SV_HELPER_NAME_COLLISION", rel, "", f"Helper view {full_name} has an ambiguous leaf name; it was not indexed."))
+                    continue
+                try:
+                    query_ast = sqlglot.parse_one(query, read="snowflake")
+                except SqlglotError as exc:
+                    diagnostics.append(Diagnostic("SV_HELPER_PARSE_ERROR", rel, "", f"Could not parse helper view {full_name}: {exc}"))
+                    continue
+                if not isinstance(query_ast, (exp.Select, exp.Union)):
+                    diagnostics.append(Diagnostic("SV_HELPER_PARSE_ERROR", rel, "", f"Helper view {full_name} is not a supported SELECT or UNION query."))
+                    continue
+                model_id = f"model:{leaf}"
+                model, children, helper_edges, _, _, helper_diags = parse_sql_model_ast(
+                    model_id, leaf, rel, query, project_name
+                )
+                selects = list(query_ast.find_all(exp.Select))
+                has_wildcard = any(
+                    isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+                    for select in selects for p in select.expressions
+                )
+                meta = dict(model.metadata)
+                meta.update({"helper_view": True, "schema_complete": bool(meta.get("schema_complete")) and not has_wildcard, "qualified_relation": full_name})
+                # A single-table unmodified wildcard can pass through known columns.
+                if isinstance(query_ast, exp.Select) and has_wildcard and not query_ast.args.get("joins") and not query_ast.args.get("with_"):
+                    from_clause = query_ast.args.get("from_")
+                    if from_clause is not None and isinstance(from_clause.this, exp.Table):
+                        table = from_clause.this
+                        for projection in query_ast.expressions:
+                            star = projection if isinstance(projection, exp.Star) else (projection.this if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star) else None)
+                            qualifier = projection.table if isinstance(projection, exp.Column) else ""
+                            if star is not None and (not qualifier or qualifier.lower() in {table.name.lower(), table.alias_or_name.lower()}) and not any(star.args.get(key) for key in ("except_", "replace", "rename")):
+                                meta["wildcard_source"] = table.name
+                nodes[model_id] = replace(model, qualified_name=full_name, metadata=meta)
+                name_lookup[leaf.lower()] = model_id
+                name_lookup[full_name.lower()] = model_id
+                for child in children:
+                    nodes[child.node_id] = child
+                edges.extend(helper_edges)
+                diagnostics.extend(helper_diags)
+                ctes = {cte.alias_or_name.lower() for cte in query_ast.find_all(exp.CTE)}
+                for table in query_ast.find_all(exp.Table):
+                    if table.name.lower() in ctes:
+                        continue
+                    qualified = ".".join(part for part in (table.catalog, table.db, table.name) if part)
+                    edges.append(DataEdge(source_id=f"physical_ref:{qualified}", target_id=model_id, kind="DEPENDS_ON"))
+            for statement in statements:
+                v_node, child_nodes, v_edges, vqrs = parse_semantic_view_sql(rel, raw_sql if len(statements) == 1 else statement)
+                if v_node is not None:
+                    nodes[v_node.node_id] = v_node
+                    name_lookup[v_node.name.lower()] = v_node.node_id
+                    for cn in child_nodes:
+                        nodes[cn.node_id] = cn
+                    edges.extend(v_edges)
+                    verified_queries.extend(vqrs)
             continue
 
         if is_ddl_csv or rel.endswith(".ddl") or (

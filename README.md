@@ -102,6 +102,25 @@ Run in pre-commit or GitHub Actions to fail PRs that silently alter metric denom
 datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on breaking
 ```
 
+#### Semantic View, Helper View & Optional Physical Schema Catalog Validation
+Semantic view extraction handles multiple statements and statically renders supported dbt templates. Simple `CREATE VIEW ... AS SELECT` helper views in the same file are indexed, including known projections and resolved upstream edges. Unresolvable templates, unsupported helper queries, and ambiguous helper names are diagnosed rather than guessed. Wildcards and opaque rendering make a schema incomplete: validation reports `SV_INCOMPLETE_COLUMNS` and never treats an absent indexed column as proof that the column is missing. A simple single-table wildcard can inherit known upstream columns, but that does not prove the full schema.
+
+`ai_assets_location` is represented by symbolic target identifiers, and `ai_assets_grants` is omitted from analysis. This is not dbt compilation or deployment verification: target-dependent branches are evaluated with a static target. Validate compiled SQL and supply complete physical schemas for authoritative checks. Re-run `sync` after upgrading: extractor-version changes trigger a rebuild (`StaleSnapshotError`) even when source files have not changed.
+
+`validate --schema-catalog catalog.json --target-database GDWH --target-schema AI_ASSETS view.sql --db graph.sqlite` uses an explicitly supplied Snowflake column snapshot. Catalog entries match exact fully qualified names, never just a table's leaf name. The target flags resolve symbolic AI-asset locations only; they do not select dbt target branches or compile dbt. A catalog older than 24 hours is rejected unless `--allow-stale-catalog` is explicitly specified; either way, validation emits its provenance. `complete: true` asserts each included relation has its complete column list, not that the catalog covers all relations.
+
+```json
+{
+  "schema_version": 1,
+  "complete": true,
+  "captured_at": "2026-11-19T20:32:15Z",
+  "source": "Snowflake INFORMATION_SCHEMA.COLUMNS; query ID ...",
+  "relations": {"GDWH.AI_ASSETS.VW_EXAMPLE": ["ID", "AMOUNT"]}
+}
+```
+
+Route syntax: `datagraph-slicer route --prompt "your question" --db /path/to/graph.sqlite`. Run `slice` on the returned anchors separately.
+
 ---
 
 ## 4. Agent Integration (Claude Code, Cursor & Codex)

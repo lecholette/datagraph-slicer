@@ -24,6 +24,9 @@ from .ingestor import (
     extract_workspace,
 )
 
+# Increment whenever extraction semantics change so unchanged source files are reindexed.
+EXTRACTION_VERSION = "3"
+
 
 def _git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -221,6 +224,7 @@ class DataGraphStore:
             and not changed_files
             and old_meta.get("workspace_root") == str(root)
             and old_meta.get("revision") == target_rev
+            and old_meta.get("extraction_version") == EXTRACTION_VERSION
         ):
             elapsed_ms = round((monotonic() - t0) * 1000.0, 2)
             counts: dict[str, int] = {}
@@ -264,6 +268,7 @@ class DataGraphStore:
                     ("workspace_root", str(root)),
                     ("project_name", extraction.project_name),
                     ("revision", target_rev),
+                    ("extraction_version", EXTRACTION_VERSION),
                 ],
             )
             self.db.executemany(
@@ -404,6 +409,8 @@ class DataGraphStore:
 
     def verify_freshness(self) -> None:
         meta_rows = {r["key"]: r["value"] for r in self.rows("SELECT key, value FROM meta")}
+        if meta_rows and meta_rows.get("extraction_version") != EXTRACTION_VERSION:
+            raise StaleSnapshotError("graph was built with an older extractor (re-run 'datagraph-slicer sync' or pass '--snapshot')")
         if meta_rows.get("revision", "WORKING_TREE") != "WORKING_TREE":
             return
         root_str = meta_rows.get("workspace_root")
