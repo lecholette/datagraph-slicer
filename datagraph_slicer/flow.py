@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """Column-level lineage & Root-Cause Analysis (RCA) flow engine across dbt CTEs, marts, and Semantic Views."""
 

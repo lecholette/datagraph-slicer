@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """Offline Snowflake Semantic View Compiler-Rule Validator, Cortex YAML Metadata Scanner, and Migration Slice Builder."""
 
@@ -20,6 +20,7 @@ from .ingestor import (
     _extract_balanced_block,
     _split_top_level_commas,
     classify_formula_additivity,
+    is_ast_pii_masked,
     is_pii_column_name,
     parse_semantic_view_sql,
     semantic_view_statements,
@@ -953,6 +954,14 @@ def validate_cortex_yaml(
                             )
 
                 is_pii, _ = is_pii_column_name(c_name)
+                if not is_pii and section in {"dimensions", "time_dimensions"} and c_expr:
+                    is_expr_pii, _ = is_pii_column_name(c_expr)
+                    if is_expr_pii and not is_ast_pii_masked(c_expr):
+                        _add_diag(
+                            "SV_METADATA_PII_LEAK",
+                            "error",
+                            f"Cortex YAML {section} '{c_name}' exposes raw PII expression '{c_expr}' without masking.",
+                        )
                 sv_list = col_item.get("sample_values")
                 if sv_list is not None and not isinstance(sv_list, list):
                     _add_diag("SV_YAML_SCHEMA_ERROR", "error", f"'sample_values' for '{c_name}' must be a list.")
@@ -975,6 +984,15 @@ def validate_cortex_yaml(
             _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Each entry in 'verified_queries' must be a mapping.")
             continue
         q_sql = str(vq.get("sql", ""))
+        if q_sql.strip():
+            try:
+                sqlglot.parse_one(q_sql, read="snowflake")
+            except SqlglotError as exc:
+                _add_diag(
+                    "SV_VERIFIED_QUERY_SYNTAX_ERROR",
+                    "error",
+                    f"Invalid SQL in verified_queries '{vq.get('name') or vq.get('question')}': {exc}",
+                )
         if _EMAIL_LITERAL_RE.search(q_sql) or _SSN_LITERAL_RE.search(q_sql):
             _add_diag(
                 "SV_METADATA_PII_LEAK",

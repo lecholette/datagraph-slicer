@@ -22,20 +22,20 @@ Full CLI reference: `datagraph-slicer --help` and `datagraph-slicer <command> --
 GRAPH="${DATAGRAPH_DB:-$(mktemp -d)/graph.sqlite}"
 datagraph-slicer sync . --db "$GRAPH"
 
-# 2. Route a natural-language task or analytics question to top candidate anchors + bounded XML slice (<25ms)
-datagraph-slicer route "Calculate uninsured bank asset percentage for institutions over 10B" \
-  --db "$GRAPH" --project-root .
+# 2. Route a natural-language task or analytics question to top candidate anchors + recommended command (<25ms)
+datagraph-slicer route --prompt "Calculate uninsured bank asset percentage for institutions over 10B" \
+  --db "$GRAPH"
 
 # 3. Slice specific tables, dbt models, or Semantic View measures within a token budget
 datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_order_fulfillment_revenue \
-  --format xml --max-tokens 2000
+  --format hybrid --max-tokens 2000
 ```
 
 ## Routing Precedence (When to Slice vs. Read SQL Directly)
 
 1. **Always Index & Route First (`sync` + `route` or `map`)**:
-   - Before running `find`, `grep`, or reading raw `.sql` / `DDL.csv` files in a warehouse or `dbt` repository (`>= 10` models/tables or any `DDL.csv` / Semantic View directory), run `datagraph-slicer sync . --db "$GRAPH"` followed by `datagraph-slicer route "<task prompt>" --db "$GRAPH" --project-root .`.
-   - `route` returns both `<routing_plan>` (ranked candidate tables/views/measures) and `<semantic_slices>` (complete with primary keys, join bridges, sample rows, and semantic invariants).
+   - Before running `find`, `grep`, or reading raw `.sql` / `DDL.csv` files in a warehouse or `dbt` repository (`>= 10` models/tables or any `DDL.csv` / Semantic View directory), run `datagraph-slicer sync . --db "$GRAPH"` followed by `datagraph-slicer route --prompt "<task prompt>" --db "$GRAPH"`.
+   - `route` returns resolved candidate anchors and the recommended `slice`/`flow`/`impact` command.
 2. **Use `<semantic_slice>` Instead of Dumping Full Schemas**:
    - Never dump an entire `DDL.csv` or read 20+ staging/intermediate `dbt` `.sql` files into context.
    - `<semantic_slice>` automatically computes foreign-key Steiner join bridges between target tables, extracts `<critical_invariant>` guards (such as `non_additive_ratio` and `NONDETERMINISTIC_LIMIT_TIE`), and includes `<sql_definition>` for target views/models.
@@ -86,7 +86,7 @@ datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_order_fulfillment_re
   ```
 - **Offline Snowflake Semantic View & Cortex YAML compiler + governance check (`validate`)**:
   ```bash
-  datagraph-slicer validate path/to/view.sql --db "$GRAPH" [--legacy-view path/to/legacy.sql]
+  datagraph-slicer validate path/to/view.sql --db "$GRAPH"
   datagraph-slicer validate path/to/cortex_model.yaml --db "$GRAPH"
   ```
 - **Scaffold a governed Snowflake Semantic View (`scaffold`)**:

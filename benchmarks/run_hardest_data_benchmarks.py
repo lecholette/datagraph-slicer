@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """Hardest Enterprise Data Benchmarks Suite for datagraph-slicer (Zero-Contamination Protocol).
 

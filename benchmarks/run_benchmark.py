@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 #!/usr/bin/env python3
 """Multi-Model A/B Benchmark Runner for datagraph-slicer.
@@ -397,7 +397,7 @@ def run_agent_on_workspace(
     t0 = time.perf_counter()
     if model.startswith("claude-"):
         cmd = [
-            "/Users/chrischolette/.local/bin/claude",
+            shutil.which("claude") or "claude",
             "-p",
             full_prompt,
             "--model",
@@ -439,7 +439,7 @@ def run_agent_on_workspace(
             }
     elif model.startswith("codex"):
         cmd = [
-            "/Users/chrischolette/.npm-global/bin/codex",
+            shutil.which("codex") or "codex",
             "exec",
             "--skip-git-repo-check",
             "--ignore-user-config",
@@ -481,7 +481,7 @@ def run_agent_on_workspace(
         }
     elif model.startswith("gemini"):
         cmd = [
-            "/Users/chrischolette/.npm-global/bin/gemini",
+            shutil.which("gemini") or "gemini",
             "-p",
             full_prompt,
             "-y",

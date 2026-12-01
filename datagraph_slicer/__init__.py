@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """datagraph-slicer: Static data warehouse, dbt, and Snowflake Semantic View graph slicer."""
 
@@ -10,7 +10,7 @@ if sys.version_info < (3, 12):
         f"datagraph-slicer requires Python 3.12+, found {sys.version.split()[0]}"
     )
 
-__version__ = "0.1.0"
+__version__ = "0.4.0"
 
 from .delta import compute_data_delta
 from .flow import trace_flow

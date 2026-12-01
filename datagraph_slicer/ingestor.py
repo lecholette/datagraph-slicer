@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """Multi-format static parser & global binder for dbt manifests, SQL ASTs (sqlglot), schema/exposure YAMLs, Cortex Analyst YAMLs, and Snowflake Semantic Views."""
 
@@ -1232,7 +1232,8 @@ def parse_semantic_view_sql(
             pass
 
     vqrs: list[VerifiedQuery] = []
-    for idx, v_match in enumerate(_AT_VQR_RE.finditer(original_sql if len(statements) == 1 else raw_sql)):
+    sql_for_vqrs = original_sql if len(statements) == 1 else raw_sql
+    for idx, v_match in enumerate(_AT_VQR_RE.finditer(sql_for_vqrs)):
         question = v_match.group(1).strip()
         v_metric = (v_match.group(2) or "").strip()
         v_sql = v_match.group(3).strip()
@@ -1245,6 +1246,39 @@ def parse_semantic_view_sql(
                 sql_query=v_sql,
             )
         )
+    ext_blocks: list[str] = []
+    for ext_m in re.finditer(
+        r"(?:WITH\s+EXTENSION\s*\(\s*CA\s*=\s*|ai_verified_queries\s*(?:=|:)\s*)(?:\$\$(.*?)\$\$|'((?:[^']|'')*)')",
+        sql_for_vqrs,
+        re.IGNORECASE | re.DOTALL,
+    ):
+        blk = ext_m.group(1) if ext_m.group(1) is not None else (ext_m.group(2) or "").replace("''", "'")
+        if blk.strip():
+            ext_blocks.append(blk)
+    for blk in ext_blocks:
+        try:
+            parsed_ext = yaml.safe_load(blk)
+        except (yaml.YAMLError, ValueError):
+            continue
+        ext_vqrs: list[Any] = []
+        if isinstance(parsed_ext, list):
+            ext_vqrs = parsed_ext
+        elif isinstance(parsed_ext, dict):
+            for key in ("verified_queries", "ai_verified_queries"):
+                val = parsed_ext.get(key)
+                if isinstance(val, list):
+                    ext_vqrs.extend(val)
+        for vq in ext_vqrs:
+            if isinstance(vq, dict) and (vq.get("question") or vq.get("name")) and vq.get("sql"):
+                vqrs.append(
+                    VerifiedQuery(
+                        query_id=f"vqr:{view_name}:{len(vqrs)}",
+                        view_id=view_id,
+                        metric_name=str(vq.get("name") or ""),
+                        question=str(vq.get("question") or vq.get("name")),
+                        sql_query=str(vq.get("sql")).strip(),
+                    )
+                )
 
     view_node = DataNode(
         node_id=view_id,

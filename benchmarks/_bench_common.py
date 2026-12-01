@@ -1,11 +1,12 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """Shared CLI runner and isolated DuckDB multiset grader utilities for datagraph-slicer benchmarks."""
 
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 import time
@@ -22,7 +23,7 @@ def call_model_cli(model: str, prompt: str) -> tuple[str, float]:
     t0 = time.perf_counter()
     if model.startswith("codex"):
         cmd = [
-            "/Users/chrischolette/.npm-global/bin/codex",
+            shutil.which("codex") or "codex",
             "exec",
             "--skip-git-repo-check",
             "--ignore-user-config",
@@ -55,7 +56,7 @@ def call_model_cli(model: str, prompt: str) -> tuple[str, float]:
         return text.strip(), elapsed
 
     cmd = [
-        "/Users/chrischolette/.local/bin/claude",
+        shutil.which("claude") or "claude",
         "-p",
         prompt,
         "--model",

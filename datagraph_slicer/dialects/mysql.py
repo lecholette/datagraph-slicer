@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """MySQL/OLTP DDL parser: CREATE TABLE, INDEX/UNIQUE KEY, FOREIGN KEY actions, and ALTER TABLE replay."""
 

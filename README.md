@@ -92,8 +92,8 @@ Migrate legacy SQL views into governed Snowflake Semantic Views and verify 100% 
 datagraph-slicer slice v_legacy_revenue_kpis --purpose migration
 
 # Deterministically validate CREATE SEMANTIC VIEW DDL or Cortex Analyst YAML:
-datagraph-slicer validate semantic_views/sv_order_revenue.sql --legacy-view models/v_legacy_revenue_kpis.sql
-datagraph-slicer validate semantic_views/cortex_finance_model.yaml
+datagraph-slicer validate semantic_views/sv_order_revenue.sql --db "$GRAPH"
+datagraph-slicer validate semantic_views/cortex_finance_model.yaml --db "$GRAPH"
 ```
 
 #### Step 6: Block Breaking Metric Drift in CI (`delta`)
@@ -107,7 +107,7 @@ Semantic view extraction handles multiple statements and statically renders supp
 
 `ai_assets_location` is represented by symbolic target identifiers, and `ai_assets_grants` is omitted from analysis. This is not dbt compilation or deployment verification: target-dependent branches are evaluated with a static target. Validate compiled SQL and supply complete physical schemas for authoritative checks. Re-run `sync` after upgrading: extractor-version changes trigger a rebuild (`StaleSnapshotError`) even when source files have not changed.
 
-`validate --schema-catalog catalog.json --target-database GDWH --target-schema AI_ASSETS view.sql --db graph.sqlite` uses an explicitly supplied Snowflake column snapshot. Catalog entries match exact fully qualified names, never just a table's leaf name. The target flags resolve symbolic AI-asset locations only; they do not select dbt target branches or compile dbt. A catalog older than 24 hours is rejected unless `--allow-stale-catalog` is explicitly specified; either way, validation emits its provenance. `complete: true` asserts each included relation has its complete column list, not that the catalog covers all relations.
+`validate --schema-catalog catalog.json --target-database ANALYTICS --target-schema SEMANTIC view.sql --db graph.sqlite` uses an explicitly supplied Snowflake column snapshot. Catalog entries match exact fully qualified names, never just a table's leaf name. The target flags resolve symbolic location macros only; they do not select dbt target branches or compile dbt. A catalog older than 24 hours is rejected unless `--allow-stale-catalog` is explicitly specified; either way, validation emits its provenance. `complete: true` asserts each included relation has its complete column list, not that the catalog covers all relations.
 
 ```json
 {
@@ -115,7 +115,7 @@ Semantic view extraction handles multiple statements and statically renders supp
   "complete": true,
   "captured_at": "2026-11-19T20:32:15Z",
   "source": "Snowflake INFORMATION_SCHEMA.COLUMNS; query ID ...",
-  "relations": {"GDWH.AI_ASSETS.VW_EXAMPLE": ["ID", "AMOUNT"]}
+  "relations": {"ANALYTICS.SEMANTIC.VW_EXAMPLE": ["ID", "AMOUNT"]}
 }
 ```
 
@@ -157,6 +157,4 @@ claude -p "Use datagraph-slicer to route and write the SQL query for uninsured b
 
 ## License
 
-Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-
-Distributed selectively under the **Authorized Recipient License** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). No redistribution, sublicensing, or external publication is permitted without prior written permission from Chris Cholette.
+Apache License 2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

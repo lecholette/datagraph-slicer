@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """Transitive upstream and downstream blast-radius analyzer across dbt models, Semantic Views, Cortex Agents, and BI liveboards."""
 

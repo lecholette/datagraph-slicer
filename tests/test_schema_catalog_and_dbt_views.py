@@ -651,6 +651,36 @@ models:
                 mig = build_migration_slice(store, target_tables=["good"])
                 ET.fromstring(mig["rendered"])
 
+    def test_semantic_view_with_extension_verified_queries_and_cortex_pii_expr_and_vqr_sql(self):
+        from datagraph_slicer.validator import validate_cortex_yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "fact_booking.sql").write_text("SELECT 1 AS booking_id, 100 AS total_price, 'a' AS customer_email")
+            (root / "sv_factoid.sql").write_text(
+                "CREATE OR REPLACE SEMANTIC VIEW SV_FACTOID\n"
+                "TABLES (b AS fact_booking PRIMARY KEY (booking_id))\n"
+                "METRICS (b.gbv AS SUM(b.total_price))\n"
+                "WITH EXTENSION (CA = 'verified_queries:\n"
+                "  - name: total_gbv\n"
+                "    question: What is customer travel spend?\n"
+                "    sql: SELECT SUM(total_price) FROM fact_booking\n"
+                "');\n"
+            )
+            with DataGraphStore(root / "g.sqlite") as store:
+                summary = store.sync(root)
+                self.assertEqual(summary["verified_queries_indexed"], 1)
+                bad_cortex = validate_cortex_yaml(
+                    store,
+                    "name: c\ntables:\n  - name: b\n    base_table: {database: D, schema: S, table: fact_booking}\n"
+                    "    dimensions:\n      - {name: display_id, expr: customer_email, data_type: TEXT}\n"
+                    "verified_queries:\n  - {name: bad, question: q, sql: 'SELEC NOT SQL'}\n",
+                )
+                self.assertFalse(bad_cortex["valid"])
+                codes = {d["code"] for d in bad_cortex["diagnostics"]}
+                self.assertIn("SV_METADATA_PII_LEAK", codes)
+                self.assertIn("SV_VERIFIED_QUERY_SYNTAX_ERROR", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 """Static base-vs-head DataGraph delta engine: metric drift, grain changes, dropped filters, PII exposure, cycles, and layer violations."""
 

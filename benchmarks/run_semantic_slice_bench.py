@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Chris Cholette. All Rights Reserved.
-# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright 2026 Chris Cholette
+# SPDX-License-Identifier: Apache-2.0
 
 #!/usr/bin/env python3
 """Track 2 Benchmark: Semantic Layer & Bounded Context Slicing (`full_catalog` vs. `datagraph_slice`).
@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -141,7 +142,7 @@ def _call_model_sql(prompt: str, model: str) -> tuple[str, int, int, float]:
     t0 = time.perf_counter()
     if model.startswith("claude-"):
         cmd = [
-            "/Users/chrischolette/.local/bin/claude",
+            shutil.which("claude") or "claude",
             "-p",
             prompt,
             "--model",
@@ -161,7 +162,7 @@ def _call_model_sql(prompt: str, model: str) -> tuple[str, int, int, float]:
         return text, in_tok, out_tok, elapsed
     elif model.startswith("codex"):
         cmd = [
-            "/Users/chrischolette/.npm-global/bin/codex",
+            shutil.which("codex") or "codex",
             "exec",
             "--skip-git-repo-check",
             "--ignore-user-config",
@@ -192,7 +193,7 @@ def _call_model_sql(prompt: str, model: str) -> tuple[str, int, int, float]:
                 out_tok += int(u.get("output_tokens", 0))
         return text, in_tok, out_tok, elapsed
     elif model.startswith("gemini"):
-        cmd = ["/Users/chrischolette/.npm-global/bin/gemini", "-p", prompt, "-o", "json"]
+        cmd = [shutil.which("gemini") or "gemini", "-p", prompt, "-o", "json"]
         if model != "gemini-default":
             cmd.extend(["-m", model])
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
