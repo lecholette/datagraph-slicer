@@ -673,13 +673,27 @@ models:
                 bad_cortex = validate_cortex_yaml(
                     store,
                     "name: c\ntables:\n  - name: b\n    base_table: {database: D, schema: S, table: fact_booking}\n"
-                    "    dimensions:\n      - {name: display_id, expr: customer_email, data_type: TEXT}\n"
-                    "verified_queries:\n  - {name: bad, question: q, sql: 'SELEC NOT SQL'}\n",
+                    "    dimensions:\n"
+                    "      - {name: display_id, expr: customer_email, data_type: TEXT}\n"
+                    "      - {name: customer_email, expr: customer_email, data_type: TEXT}\n"
+                    "      - {name: safe_lit, expr: \"'ssn'\", data_type: TEXT}\n"
+                    "verified_queries:\n  - {name: bad, question: q, sql: 'SELECT FROM broken alice@example.com'}\n",
                 )
                 self.assertFalse(bad_cortex["valid"])
                 codes = {d["code"] for d in bad_cortex["diagnostics"]}
                 self.assertIn("SV_METADATA_PII_LEAK", codes)
                 self.assertIn("SV_VERIFIED_QUERY_SYNTAX_ERROR", codes)
+                rendered_diags = json.dumps(bad_cortex["diagnostics"])
+                self.assertNotIn("alice@example.com", rendered_diags)
+                self.assertEqual(sum(1 for d in bad_cortex["diagnostics"] if d["code"] == "SV_METADATA_PII_LEAK"), 3)
+                self.assertFalse(
+                    any("safe_lit" in d["message"] for d in bad_cortex["diagnostics"] if d["code"] == "SV_METADATA_PII_LEAK")
+                )
+
+            from datagraph_slicer.lazy_slicer import lazy_slice_data_graph
+
+            lazy_res = lazy_slice_data_graph(["SV_FACTOID.gbv"], root=root, max_tokens=4000, no_callers=True)
+            self.assertEqual(len(lazy_res["verified_queries"]), 1)
 
 
 if __name__ == "__main__":

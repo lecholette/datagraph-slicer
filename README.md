@@ -1,18 +1,37 @@
 # datagraph-slicer
 
-**Static data warehouse, `dbt`, and Snowflake Semantic View graph slicer for AI agents, data engineers, and CI pipelines.**
+**Static data warehouse, `dbt`, and Snowflake Semantic View graph slicer for coding agents, data engineers, and CI pipelines.**
 
-`datagraph-slicer` builds a fast (`<50ms`), deterministic SQLite graph of your data warehouse (`dbt` SQL/Jinja models, DDL schemas, Snowflake `CREATE SEMANTIC VIEW` definitions, Cortex Analyst YAML models, and BI exposures) and exposes bounded XML context slices (`slice`), task routing (`route`), column-level CTE lineage (`flow`), downstream blast-radius (`impact`), semantic view validation (`validate`), and pre-commit metric-drift checks (`delta`).
+`datagraph-slicer` builds a fast (`<50ms`), deterministic SQLite graph of your data warehouse—covering `dbt` SQL/Jinja models, `schema.yml` and `sources.yml` metadata, Snowflake `DDL.csv` and `.sql` schemas, MySQL OLTP DDL/migrations, Snowflake `CREATE SEMANTIC VIEW` definitions, Cortex Analyst YAML models, and BI exposures. From that graph, agents and CI pipelines can route natural-language questions (`route`), extract token-budgeted context slices (`slice`), trace column-level CTE lineage (`flow`), inspect downstream blast radius (`impact`), validate semantic definitions offline (`validate`), and block breaking metric drift in pull requests (`delta`).
+
+**`v0.4.1`** · Python 3.12+ · **Snowflake SQL, `dbt` SQL/Jinja, MySQL DDL, Cortex Analyst YAML** · Apache 2.0
 
 ---
 
-## 1. Why Use `datagraph-slicer`?
+## Why Use `datagraph-slicer`?
 
-When AI coding agents or analysts work against real enterprise data warehouses (50–500+ tables, multi-hop `dbt` staging/intermediate/mart layers, and Snowflake Semantic Views), dumping full schemas or letting agents `grep` raw SQL fails in two ways:
-1. **Context Overload & Token Burn**: Agents burn thousands of tokens reading irrelevant tables, hallucinate join paths across 100+ DDL files, and time out on multi-step lineage tasks.
-2. **Silent Semantic Bugs**: Even when a query *parses* and *executes*, it frequently returns subtly wrong numbers due to **1:N fan-out (chasm) traps**, **averaging non-additive ratios**, **dropping staging/CDC eligibility filters** (`_fivetran_deleted = FALSE`, `status = 'SETTLED'`), or **non-deterministic `LIMIT 1` tie-breaking**.
+When an AI coding agent or analyst works in a real warehouse (50–500+ tables across multi-hop `dbt` staging, intermediate, and mart layers), letting the agent `grep` raw SQL or dumping full `DDL.csv` schemas into the prompt fails for two distinct reasons:
 
-### Proven Impact Across 4 Enterprise Benchmarks (2026)
+1. **Context overload hides the right tables and joins.** Reading 20+ staging models and 100+ table definitions burns thousands of tokens before the agent writes a single line of SQL, causing it to miss composite primary keys, pick the wrong mart grain, or hallucinate join paths.
+2. **Syntactically valid SQL still produces silently wrong numbers.** A query that parses and executes cleanly can still overcount revenue or break executive metrics through **1:N fan-out (chasm) traps** (joining two child fact tables before aggregating), **non-additive ratio averaging** (computing `AVG(nrr)` instead of `SUM(retained) / NULLIF(SUM(starting), 0)`), **dropped eligibility predicates** (omitting `WHERE _fivetran_deleted = FALSE` or `status = 'SETTLED'` during a view migration), or **undocumented `LIMIT 1` tie-breaking**.
+
+`datagraph-slicer` solves both problems before any warehouse query runs: it prunes irrelevant tables down to a bounded `<semantic_slice>` via Personalized PageRank and foreign-key Steiner trees, while attaching explicit `<critical_invariant>` guards and offline AST validation diagnostics.
+
+```mermaid
+flowchart LR
+    subgraph Raw["Unconstrained Agent (Raw Schema Dumps)"]
+        D1["100+ DDL.csv & dbt SQL files"] --> B1["Context Bloat (5k-10k+ tokens)"]
+        B1 --> E1["Wrong Grain, Fan-Out Traps & Dropped WHERE Filters"]
+    end
+
+    subgraph Sliced["datagraph-slicer (Deterministic Warehouse Graph)"]
+        S1["sync / slice --root / slice --repo"] --> G1["SQLite Lineage, FK & Semantic Graph"]
+        G1 --> R1["route + slice (<= 2k tokens, PKs + Steiner Joins + Invariants)"]
+        G1 --> V1["validate & delta (Offline Compiler, PII & Drift Gates)"]
+    end
+```
+
+### Proven Benchmark Impact (2026)
 
 | Benchmark Suite | Baseline (`pass@1`) | With `datagraph-slicer` (`pass@1`) | With 2-Shot Validator Repair (`pass@2`) | Context Token Reduction |
 | :--- | :---: | :---: | :---: | :---: |
@@ -23,91 +42,93 @@ When AI coding agents or analysts work against real enterprise data warehouses (
 
 ---
 
-## 2. What Problems Does It Solve?
+## How It Works
 
-| Failure Mode | What Goes Wrong Without `datagraph-slicer` | How `datagraph-slicer` Solves It |
-| :--- | :--- | :--- |
-| **1. Multi-Fact Chasm & Fan-Out Traps** | Joining two 1:N child fact tables (`FACT_ORDERS` + `FACT_PAYMENT_ATTEMPTS`) in one `SELECT` multiplies `SUM(order_amount)` by the number of payment retries per order. | `slice` and `flow` compute foreign-key cardinality and Steiner join bridges; `validate` blocks cross-table additive expressions (`SV_MULTI_FACT_FANOUT_RISK`) before execution. |
-| **2. Non-Additive Ratio Averaging** | Models compute `AVG(customer_nrr)` or sum cohort percentages instead of `SUM(retained_arr) / NULLIF(SUM(starting_arr), 0)`. | `ingestor` AST-classifies every formula as `additive`, `semi_additive`, or `non_additive_ratio` and injects `<critical_invariant>` guards into `<semantic_slice>`. |
-| **3. Dropped Staging / CDC Eligibility Filters** | When migrating legacy views to `dbt` or Snowflake Semantic Views, agents drop `WHERE _fivetran_deleted = FALSE`, `is_voided = 0`, or `status = 'CAPTURED'`—or put an illegal top-level `WHERE` on `CREATE SEMANTIC VIEW`. | Extracts `mandatory_where` predicates from legacy SQL and verifies via AST conjunctive coverage (`validate`) that every eligibility predicate survives inside governed `CASE WHEN` facts/metrics. |
-| **4. Undocumented `LIMIT 1` Tie-Breaking Drift** | Leaderboard/cohort `dbt` models using `ORDER BY score DESC LIMIT 1` return arbitrary rows on ties or miss sibling columns when refactored to `RANK() = 1`. | Automatically detects non-deterministic `ORDER BY ... LIMIT N` patterns (`NONDETERMINISTIC_LIMIT_TIE`) and includes the full `<sql_definition>` for affected models. |
-| **5. Warehouse Schema Overload (100+ Tables)** | Passing an entire Snowflake schema (`DDL.csv` + JSON samples) exceeds prompt budgets and causes models to pick wrong tables or invent columns. | `route` + `slice` use Personalized PageRank, FK-Steiner trees, and column-stem matching to prune 9,000+ token schemas down to a `1,000–2,000` token `<semantic_slice>` containing only the exact target tables, join keys, and sample rows. |
-| **6. Unmasked PII & Breaking Metric Drift in PRs** | A staging change silently alters a downstream CFO metric denominator or exposes raw `email` / `ssn` / `tax_id` in Cortex Analyst `verified_queries`. | `delta` and `validate` audit PR diffs offline in `<50ms` for formula/grain drift, circular `ref()` cycles, forbidden layer imports, and unmasked PII (`SV_METADATA_PII_LEAK`). |
+Each stage of `datagraph-slicer` builds on the previous one so structural facts are extracted once and reused across routing, slicing, validation, and CI:
+
+1. **Static Parsing & Graph Construction (`sync`)**: `ingestor` walks the workspace (rejecting symlinks outside the repository root) and parses `dbt` SQL/Jinja models in a sandboxed Jinja environment, `schema.yml`/`sources.yml`, Snowflake `DDL.csv`/`.sql`, MySQL DDL/migrations (`--dialect mysql` or auto-detected), Snowflake `CREATE SEMANTIC VIEW` DDL (including `WITH EXTENSION` verified queries), and Cortex Analyst YAML. Every model, column, relationship, formula additivity class, mandatory filter, and PII tag is stored in a local SQLite snapshot (`.datagraph/graph.sqlite`) tagged with an `EXTRACTION_VERSION` so upgrades automatically invalidate stale caches.
+2. **Graph-Guided Routing & Bounded Slicing (`route` & `slice`)**: Given a natural-language prompt (`route --prompt "..."`) or explicit anchors (`slice`), `datagraph-slicer` scores candidate metrics and models using lexical matching + Personalized PageRank, then induces a connected join graph using FK-Steiner trees. It serializes only the target definitions, join keys, non-additive/filter `<critical_invariant>` warnings, and verified queries within `--max-tokens` (`xml`, `hybrid`, `markdown`, or `json`). On large unindexed repositories or remote GitHub repos, `slice --root` and `slice --repo owner/name` explore only the reachable neighborhood without a full upfront `sync`.
+3. **Lineage, Blast Radius, Offline Validation & PR Drift (`flow`, `impact`, `validate`, `delta`)**: `flow` traces backward or forward column expressions across CTEs and compares filter/grain divergences between two pipelines (`--from ... --to ...`). `impact` walks downstream `DEPENDS_ON` and `EXPOSES` edges to list every affected mart, semantic view, and dashboard. `validate` checks `CREATE SEMANTIC VIEW` DDL and Cortex Analyst YAML offline against the indexed warehouse (and optional `--schema-catalog`), blocking top-level `WHERE` clauses, multi-fact fan-out, unmasked PII column expressions, and invalid `verified_queries` SQL. `delta` compares base and head snapshots to flag denominator drift, dropped filters, new cycles, and PII leaks in CI.
 
 ---
 
-## 3. How to Use It
+## How to Use It
 
-### Installation
+### Installation (Python 3.12+)
 
-From the pre-built wheel (`Python >= 3.12`):
 ```bash
-uv pip install datagraph_slicer-0.1.0-py3-none-any.whl
+# Recommended: install CLI globally with uv
+uv tool install "git+https://github.com/lecholette/datagraph-slicer.git@v0.4.1"
 datagraph-slicer --version
-```
-Or from source:
-```bash
+
+# Or install from a local clone for development
 uv pip install -e ".[test,bench]"
 ```
 
 ### Core CLI Workflow
 
-#### Step 1: Index a Warehouse or `dbt` Project (`sync`)
-Parses `dbt` SQL/Jinja models, `schema.yml`, raw Snowflake `DDL.csv` / `.sql` schemas, `CREATE SEMANTIC VIEW` files, and Cortex Analyst `.yaml` files into `.datagraph/graph.sqlite`:
+#### 1. Index a Warehouse or `dbt` Project (`sync`)
+
 ```bash
-datagraph-slicer sync /path/to/warehouse
+GRAPH="${DATAGRAPH_DB:-$(mktemp -d)/graph.sqlite}"
+datagraph-slicer sync /path/to/warehouse --db "$GRAPH"
+
+# Restrict indexing to specific subdirectories while preserving repo-root paths:
+datagraph-slicer sync /path/to/monorepo --scope dbt_marts --scope dbt_dwh --db "$GRAPH"
 ```
 
-#### Step 2: Route a Natural-Language Task & Extract a Bounded Slice (`route` / `slice`)
-Give an AI agent or analyst the exact `<semantic_slice>` needed to answer a question or complete a `dbt` ticket:
-```bash
-# Route a natural-language question or ticket to the top candidate anchors + XML slice:
-datagraph-slicer route "Calculate uninsured bank asset percentage for institutions over 10B" \
-  --project-root /path/to/warehouse
+#### 2. Route a Question & Slice Bounded Context (`route` & `slice`)
 
-# Or slice specific anchors directly with a strict token budget:
-datagraph-slicer slice SV_FINANCE_IR.nrr --format xml --max-tokens 800
+```bash
+# Route a natural-language analytics question to top anchors + recommended command:
+datagraph-slicer route --prompt "What is customer travel spend?" --db "$GRAPH"
+
+# Slice specific views, metrics, or tables in compact hybrid XML/markdown format:
+datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_orders --format hybrid --max-tokens 2000
+
+# Lazy slice without upfront sync (local directory or remote GitHub repo via gh CLI):
+datagraph-slicer slice --root /path/to/warehouse fact_orders --format hybrid --max-tokens 2000
+datagraph-slicer slice --repo owner/warehouse --ref main --no-callers fact_orders --format hybrid
 ```
 
-#### Step 3: Trace Column-Level Lineage & Filter Divergences (`flow`)
-Trace where a column or metric comes from across CTEs, staging models, and marts, or compare why two pipelines disagree:
+#### 3. Trace Column Lineage & Downstream Blast Radius (`flow` & `impact`)
+
 ```bash
 # Backward column-level lineage through CTEs and upstream tables:
-datagraph-slicer flow SV_ERP_GL.revenue_usd --direction backward
+datagraph-slicer flow SV_ERP_GL.revenue_usd --direction backward --db "$GRAPH"
 
-# Compare why two marts produce different numbers for the same metric:
-datagraph-slicer flow --metric revenue_usd --from mart --to netsuite
+# Compare why two pipelines diverge on the same metric:
+datagraph-slicer flow --metric revenue_usd --from mart --to legacy --db "$GRAPH"
+
+# List downstream marts, semantic views, and BI exposures affected by a table change:
+datagraph-slicer impact stg_erp_gl_entries --db "$GRAPH"
 ```
 
-#### Step 4: Check Downstream Blast Radius Before Changing a Table (`impact`)
-See every downstream `dbt` mart, Snowflake Semantic View, Cortex Agent, and BI dashboard affected by a table or column change:
-```bash
-datagraph-slicer impact stg_erp_gl_entries
-```
+#### 4. Migrate, Validate & Gate PRs (`slice --purpose migration`, `validate`, `delta`)
 
-#### Step 5: Scaffold & Validate Snowflake Semantic Views / Cortex YAML (`scaffold` & `validate`)
-Migrate legacy SQL views into governed Snowflake Semantic Views and verify 100% compiler + grain + PII compliance offline:
 ```bash
 # Generate a <migration_slice> with candidate tables, composite PKs, and mandatory filters:
-datagraph-slicer slice v_legacy_revenue_kpis --purpose migration
+datagraph-slicer slice v_legacy_revenue_kpis --purpose migration --db "$GRAPH"
 
 # Deterministically validate CREATE SEMANTIC VIEW DDL or Cortex Analyst YAML:
 datagraph-slicer validate semantic_views/sv_order_revenue.sql --db "$GRAPH"
 datagraph-slicer validate semantic_views/cortex_finance_model.yaml --db "$GRAPH"
-```
 
-#### Step 6: Block Breaking Metric Drift in CI (`delta`)
-Run in pre-commit or GitHub Actions to fail PRs that silently alter metric denominators, drop `WHERE` filters, introduce cycles, or leak PII:
-```bash
+# Fail CI on breaking metric drift, dropped filters, cycles, or PII leaks:
 datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on breaking
 ```
 
-#### Semantic View, Helper View & Optional Physical Schema Catalog Validation
-Semantic view extraction handles multiple statements and statically renders supported dbt templates. Simple `CREATE VIEW ... AS SELECT` helper views in the same file are indexed, including known projections and resolved upstream edges. Unresolvable templates, unsupported helper queries, and ambiguous helper names are diagnosed rather than guessed. Wildcards and opaque rendering make a schema incomplete: validation reports `SV_INCOMPLETE_COLUMNS` and never treats an absent indexed column as proof that the column is missing. A simple single-table wildcard can inherit known upstream columns, but that does not prove the full schema.
+### Optional Physical Schema Catalog (`validate --schema-catalog`)
 
-`ai_assets_location` is represented by symbolic target identifiers, and `ai_assets_grants` is omitted from analysis. This is not dbt compilation or deployment verification: target-dependent branches are evaluated with a static target. Validate compiled SQL and supply complete physical schemas for authoritative checks. Re-run `sync` after upgrading: extractor-version changes trigger a rebuild (`StaleSnapshotError`) even when source files have not changed.
+Static `dbt` parsing cannot always infer every column when models use `SELECT *` or opaque macros (validation reports `SV_INCOMPLETE_COLUMNS` instead of guessing). To validate Semantic Views against an exact physical snapshot from Snowflake `INFORMATION_SCHEMA.COLUMNS`, supply `--schema-catalog`:
 
-`validate --schema-catalog catalog.json --target-database ANALYTICS --target-schema SEMANTIC view.sql --db graph.sqlite` uses an explicitly supplied Snowflake column snapshot. Catalog entries match exact fully qualified names, never just a table's leaf name. The target flags resolve symbolic location macros only; they do not select dbt target branches or compile dbt. A catalog older than 24 hours is rejected unless `--allow-stale-catalog` is explicitly specified; either way, validation emits its provenance. `complete: true` asserts each included relation has its complete column list, not that the catalog covers all relations.
+```bash
+datagraph-slicer validate --schema-catalog catalog.json \
+  --target-database ANALYTICS --target-schema SEMANTIC \
+  semantic_views/sv_order_revenue.sql --db "$GRAPH"
+```
+
+Catalog entries match exact fully qualified names (never just leaf names), and catalogs older than 24 hours are rejected unless `--allow-stale-catalog` is explicitly passed:
 
 ```json
 {
@@ -119,30 +140,18 @@ Semantic view extraction handles multiple statements and statically renders supp
 }
 ```
 
-Route syntax: `datagraph-slicer route --prompt "your question" --db /path/to/graph.sqlite`. Run `slice` on the returned anchors separately.
-
 ---
 
-## 4. Agent Integration (Claude Code, Cursor & Codex)
+## Agent Skill Integration (Claude Code, Cursor, Codex & Antigravity)
 
-The source distribution ships ready-to-use agent skills and rules so **Claude Code**, **Cursor**, **Codex CLI (`codex`)**, and **Antigravity** automatically invoke `datagraph-slicer` on SQL, `dbt`, and Snowflake Semantic View tasks:
+Install the bundled [`SKILL.md`](.claude/skills/datagraph-slicer/SKILL.md) so your coding agent automatically indexes, routes, slices, and validates SQL/`dbt`/Semantic View changes before reading raw schema files:
 
-| Agent / IDE | Bundled File in Repo / Tarball | Installation Command |
+| Agent / IDE | Bundled File | Installation Command |
 | :--- | :--- | :--- |
 | **Claude Code** | [`.claude/skills/datagraph-slicer/SKILL.md`](.claude/skills/datagraph-slicer/SKILL.md) | `mkdir -p ~/.claude/skills/datagraph-slicer && cp .claude/skills/datagraph-slicer/SKILL.md ~/.claude/skills/datagraph-slicer/SKILL.md` |
 | **Cursor** | [`.cursor/rules/datagraph-slicer.mdc`](.cursor/rules/datagraph-slicer.mdc) | `mkdir -p /path/to/repo/.cursor/rules && cp .cursor/rules/datagraph-slicer.mdc /path/to/repo/.cursor/rules/` |
-| **Codex CLI (`codex`)** | [`AGENTS.md`](AGENTS.md) & [`.claude/skills/datagraph-slicer/SKILL.md`](.claude/skills/datagraph-slicer/SKILL.md) | `mkdir -p ~/.codex/skills/datagraph-slicer && cp .claude/skills/datagraph-slicer/SKILL.md ~/.codex/skills/datagraph-slicer/SKILL.md` (or copy `AGENTS.md` into your warehouse root) |
+| **Codex CLI (`codex`)** | [`AGENTS.md`](AGENTS.md) & [`.claude/skills/datagraph-slicer/SKILL.md`](.claude/skills/datagraph-slicer/SKILL.md) | `mkdir -p ~/.codex/skills/datagraph-slicer && cp .claude/skills/datagraph-slicer/SKILL.md ~/.codex/skills/datagraph-slicer/SKILL.md` |
 | **Antigravity** | [`.claude/skills/datagraph-slicer/SKILL.md`](.claude/skills/datagraph-slicer/SKILL.md) | `mkdir -p ~/.gemini/config/skills/datagraph-slicer && cp .claude/skills/datagraph-slicer/SKILL.md ~/.gemini/config/skills/datagraph-slicer/SKILL.md` |
-
-### Running with Codex CLI or Claude Code Headless
-
-```bash
-# Codex CLI (automatically reads AGENTS.md / ~/.codex/skills/datagraph-slicer/SKILL.md):
-codex exec "Use datagraph-slicer to trace revenue_usd lineage and validate semantic_views/sv_order_revenue.sql"
-
-# Claude Code CLI (automatically loads ~/.claude/skills/datagraph-slicer/SKILL.md):
-claude -p "Use datagraph-slicer to route and write the SQL query for uninsured bank assets over 10B"
-```
 
 ---
 
@@ -150,8 +159,8 @@ claude -p "Use datagraph-slicer to route and write the SQL query for uninsured b
 
 - **Hardest Enterprise Data Benchmarks Report (2026)**: [`docs/hardest_data_benchmarks_report_2026.md`](docs/hardest_data_benchmarks_report_2026.md)
 - **Multi-Model A/B Benchmark Results (`ade-bench` & `semantic-slice`)**: [`docs/multi_model_benchmark_results_2026.md`](docs/multi_model_benchmark_results_2026.md)
-- **Codex Astra (`gpt-6-astra`) MySQL $\rightarrow$ dbt $\rightarrow$ Snowflake Semantic Views $\rightarrow$ Cortex Plan**: [`docs/codex_astra_mysql_dbt_snowflake_cortex_test_plan.md`](docs/codex_astra_mysql_dbt_snowflake_cortex_test_plan.md)
-- **Codex Astra (`gpt-6-astra`) Architectural Overview & Strategic Roadmap**: [`docs/codex_astra_overview_strategic_next_steps.md`](docs/codex_astra_overview_strategic_next_steps.md)
+- **MySQL $\rightarrow$ dbt $\rightarrow$ Snowflake Semantic Views $\rightarrow$ Cortex Plan**: [`docs/codex_astra_mysql_dbt_snowflake_cortex_test_plan.md`](docs/codex_astra_mysql_dbt_snowflake_cortex_test_plan.md)
+- **Architectural Overview & Strategic Roadmap**: [`docs/codex_astra_overview_strategic_next_steps.md`](docs/codex_astra_overview_strategic_next_steps.md)
 - **arXiv Literature Synthesis (2024–2026)**: [`docs/arxiv_literature_synthesis_2026.md`](docs/arxiv_literature_synthesis_2026.md)
 - **System Design Specification**: [`docs/fable_5_2_datagraph_slicer_design.md`](docs/fable_5_2_datagraph_slicer_design.md)
 

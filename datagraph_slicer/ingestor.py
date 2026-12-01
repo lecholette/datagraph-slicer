@@ -1274,7 +1274,7 @@ def parse_semantic_view_sql(
                     VerifiedQuery(
                         query_id=f"vqr:{view_name}:{len(vqrs)}",
                         view_id=view_id,
-                        metric_name=str(vq.get("name") or ""),
+                        metric_name=str(vq.get("metric") or ""),
                         question=str(vq.get("question") or vq.get("name")),
                         sql_query=str(vq.get("sql")).strip(),
                     )
@@ -1775,8 +1775,13 @@ def _attach_cross_table_schema_invariants(nodes: dict[str, DataNode], root: Path
 
         # Load companion <TABLE_NAME>.json if present in the same directory as DDL.csv
         if m.file_path.lower().endswith("ddl.csv") and root.is_dir():
+            root_resolved = root.resolve()
             json_cand = root / Path(m.file_path).parent / f"{m.name}.json"
-            if json_cand.is_file():
+            if (
+                json_cand.is_file()
+                and not json_cand.is_symlink()
+                and json_cand.resolve().is_relative_to(root_resolved)
+            ):
                 try:
                     j_doc = json.loads(json_cand.read_text(encoding="utf-8", errors="replace"))
                     if isinstance(j_doc, dict):
@@ -2022,10 +2027,16 @@ def _extract_workspace_impl(
 ) -> WorkspaceExtraction:
     if file_blobs is None:
         file_blobs = {}
-        for p in sorted(root.rglob("*")):
-            if not p.is_file():
+        root_resolved = root.resolve()
+        for p in sorted(root_resolved.rglob("*")):
+            if p.is_symlink() or not p.is_file():
                 continue
-            rel = p.relative_to(root).as_posix()
+            try:
+                if not p.resolve().is_relative_to(root_resolved):
+                    continue
+                rel = p.relative_to(root_resolved).as_posix()
+            except (OSError, ValueError):
+                continue
             if any(
                 part.startswith(".") or part in {".venv", "venv", "__pycache__", "node_modules", "dbt_packages"}
                 for part in Path(rel).parts

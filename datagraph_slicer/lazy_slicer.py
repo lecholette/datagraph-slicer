@@ -189,7 +189,21 @@ def lazy_slice_data_graph(
                         ("workspace_root", str(root_path)),
                         ("project_name", extraction.project_name),
                         ("revision", provider.resolve_ref()),
-                        ("extraction_version", "4"),
+                        ("extraction_version", "5"),
+                    ],
+                )
+                store.db.executemany(
+                    "INSERT INTO verified_queries(query_id, view_id, metric_name, question, sql_query) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (vq.query_id, vq.view_id, vq.metric_name, vq.question, vq.sql_query)
+                        for vq in extraction.verified_queries
+                    ],
+                )
+                store.db.executemany(
+                    "INSERT INTO diagnostics(code, file_path, node_id, message) VALUES (?, ?, ?, ?)",
+                    [
+                        (d.code, d.file_path, d.node_id, d.message)
+                        for d in extraction.diagnostics
                     ],
                 )
                 store.db.executemany(

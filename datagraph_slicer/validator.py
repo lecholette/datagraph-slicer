@@ -954,13 +954,19 @@ def validate_cortex_yaml(
                             )
 
                 is_pii, _ = is_pii_column_name(c_name)
-                if not is_pii and section in {"dimensions", "time_dimensions"} and c_expr:
-                    is_expr_pii, _ = is_pii_column_name(c_expr)
-                    if is_expr_pii and not is_ast_pii_masked(c_expr):
+                if section in {"dimensions", "time_dimensions"} and c_expr:
+                    try:
+                        c_ast = sqlglot.parse_one(c_expr, read="snowflake")
+                        has_raw_pii_col = any(
+                            is_pii_column_name(col.name)[0] for col in c_ast.find_all(exp.Column) if col.name
+                        )
+                    except SqlglotError:
+                        has_raw_pii_col = is_pii_column_name(c_expr)[0]
+                    if has_raw_pii_col and not is_ast_pii_masked(c_expr):
                         _add_diag(
                             "SV_METADATA_PII_LEAK",
                             "error",
-                            f"Cortex YAML {section} '{c_name}' exposes raw PII expression '{c_expr}' without masking.",
+                            f"Cortex YAML {section} '{c_name}' exposes raw PII column without masking.",
                         )
                 sv_list = col_item.get("sample_values")
                 if sv_list is not None and not isinstance(sv_list, list):
@@ -984,14 +990,25 @@ def validate_cortex_yaml(
             _add_diag("SV_YAML_SCHEMA_ERROR", "error", "Each entry in 'verified_queries' must be a mapping.")
             continue
         q_sql = str(vq.get("sql", ""))
+        vq_label = str(vq.get("name") or vq.get("question") or "<unnamed>")
         if q_sql.strip():
             try:
-                sqlglot.parse_one(q_sql, read="snowflake")
+                parsed_vqs = [s for s in sqlglot.parse(q_sql, read="snowflake") if s is not None]
+                if (
+                    len(parsed_vqs) != 1
+                    or not isinstance(parsed_vqs[0], (exp.Select, exp.Union, exp.Subquery))
+                    or (isinstance(parsed_vqs[0], exp.Select) and not parsed_vqs[0].expressions)
+                ):
+                    _add_diag(
+                        "SV_VERIFIED_QUERY_SYNTAX_ERROR",
+                        "error",
+                        f"Invalid SQL in verified_queries '{vq_label}': expected a single SELECT query with projections.",
+                    )
             except SqlglotError as exc:
                 _add_diag(
                     "SV_VERIFIED_QUERY_SYNTAX_ERROR",
                     "error",
-                    f"Invalid SQL in verified_queries '{vq.get('name') or vq.get('question')}': {exc}",
+                    f"Invalid SQL in verified_queries '{vq_label}' ({type(exc).__name__}).",
                 )
         if _EMAIL_LITERAL_RE.search(q_sql) or _SSN_LITERAL_RE.search(q_sql):
             _add_diag(
