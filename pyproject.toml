@@ -40,7 +40,7 @@ datagraph-slicer = "datagraph_slicer.cli:main"
 Homepage = "https://github.com/lecholette/datagraph-slicer"
 
 [tool.setuptools]
-packages = ["datagraph_slicer"]
+packages = ["datagraph_slicer", "datagraph_slicer.dialects"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

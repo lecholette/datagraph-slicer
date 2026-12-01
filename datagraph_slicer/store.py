@@ -116,7 +116,15 @@ def _scan_workspace_blobs(
                 continue
             rel = (dir_rel / fname).as_posix() if dir_rel != Path(".") else fname
             if _is_indexed_relpath(rel) and _matches_scope(rel, scope):
-                file_blobs[rel] = (Path(dirpath) / fname).read_bytes()
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink():
+                    continue
+                try:
+                    if not fpath.resolve().is_relative_to(root_resolved):
+                        continue
+                except OSError:
+                    continue
+                file_blobs[rel] = fpath.read_bytes()
     return file_blobs
 
 

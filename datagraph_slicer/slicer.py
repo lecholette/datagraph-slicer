@@ -10,6 +10,7 @@ import heapq
 import json
 import math
 import re
+import shlex
 from typing import Any
 import xml.sax.saxutils as saxutils
 
@@ -1176,13 +1177,13 @@ def route_data_prompt(
         mode = "view_fallback"
         if confident and is_reconcile and len(scored) >= 2:
             mode = "reconcile_flow"
-            rec_cmd = f"datagraph-slicer flow --metric {scored[0][1].name} --from {scored[0][1].name} --to {scored[1][1].name}"
+            rec_cmd = shlex.join(["datagraph-slicer", "flow", "--metric", scored[0][1].name, "--from", scored[0][1].name, "--to", scored[1][1].name])
         elif confident and is_impact and scored:
             mode = "impact_query"
-            rec_cmd = f"datagraph-slicer impact --table {scored[0][1].name}"
+            rec_cmd = shlex.join(["datagraph-slicer", "impact", "--table", scored[0][1].name])
         elif confident and scored:
             mode = "metric_slice"
-            rec_cmd = f"datagraph-slicer slice --metric {scored[0][1].name} --format xml --max-tokens 800"
+            rec_cmd = shlex.join(["datagraph-slicer", "slice", "--metric", scored[0][1].name, "--format", "xml", "--max-tokens", "800"])
         else:
             rec_cmd = "datagraph-slicer map --format markdown"
 

@@ -224,10 +224,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.purpose == "migration":
                 with DataGraphStore(db_path, read_only=True) as store:
                     target_view = args.view[0] if args.view else "SV_MIGRATED_ANALYTICS"
+                    migration_tables = [*(args.table or ()), *args.anchors] or None
                     res = build_migration_slice(
                         store,
                         target_view=target_view,
-                        target_tables=args.table or None,
+                        target_tables=migration_tables,
                         fmt="json" if args.format == "json" else "xml",
                     )
                 print(res["rendered"])
@@ -455,3 +456,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(message + "".join(line + "\n" for line in hints))
         return 2
     return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

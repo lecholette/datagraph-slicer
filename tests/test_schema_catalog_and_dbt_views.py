@@ -600,6 +600,57 @@ models:
             finally:
                 store.close()
 
+    def test_security_symlink_shell_quoting_yaml_shapes_mysql_pii_and_migration_xml(self):
+        import xml.etree.ElementTree as ET
+        from datagraph_slicer.ingestor import extract_workspace
+        from datagraph_slicer.slicer import route_data_prompt
+        from datagraph_slicer.store import _scan_workspace_blobs
+        from datagraph_slicer.validator import build_migration_slice
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            outside = root / "outside.sql"
+            outside.write_text("SELECT 1 AS secret_col")
+            (ws / "linked.sql").symlink_to(outside)
+            (ws / "good.sql").write_text("SELECT 1 AS id, 2 AS amt")
+            blobs = _scan_workspace_blobs(ws)
+            self.assertNotIn("linked.sql", blobs)
+            self.assertIn("good.sql", blobs)
+
+            bad = extract_workspace(
+                ws,
+                file_blobs={
+                    "bad.yml": b"models: [",
+                    "bad_shape.yml": b"models: [hello]",
+                    "manifest.json": b"[]",
+                },
+            )
+            codes = {d.code for d in bad.diagnostics}
+            self.assertIn("YAML_PARSE_ERROR", codes)
+            self.assertIn("MANIFEST_SCHEMA_ERROR", codes)
+
+            mysql_ext = extract_workspace(
+                ws,
+                file_blobs={"s.sql": b"CREATE TABLE `users` (`id` INT PRIMARY KEY, `amount` INT);"},
+                dialect="mysql",
+            )
+            cols = {n.name: n for n in mysql_ext.nodes.values() if n.kind == "column"}
+            self.assertFalse(cols["id"].unmasked_pii)
+            self.assertFalse(cols["amount"].unmasked_pii)
+
+            (ws / "cortex.yml").write_text(
+                "name: evil_view\ntables:\n  - name: t\n    base_table: {database: D, schema: S, table: T}\n"
+                "    measures:\n      - name: 'sales; echo PWNED'\n        description: 'sales revenue'\n        synonyms: ['sales']\n        expr: amount\n        default_aggregation: sum\n        data_type: NUMBER\n"
+            )
+            with DataGraphStore(root / "g.sqlite") as store:
+                store.sync(ws)
+                routed = route_data_prompt(store, "sales revenue")
+                self.assertIn("'sales; echo PWNED'", routed["recommended_command"])
+                mig = build_migration_slice(store, target_tables=["good"])
+                ET.fromstring(mig["rendered"])
+
 
 if __name__ == "__main__":
     unittest.main()

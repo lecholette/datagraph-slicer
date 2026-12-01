@@ -2045,9 +2045,25 @@ def _extract_workspace_impl(
             continue
         try:
             doc = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
-        except (yaml.YAMLError, UnicodeDecodeError, ValueError):
+        except (yaml.YAMLError, UnicodeDecodeError, ValueError) as exc:
+            diagnostics.append(
+                Diagnostic(
+                    code="YAML_PARSE_ERROR",
+                    file_path=rel,
+                    node_id="",
+                    message=f"Failed to parse YAML: {exc}",
+                )
+            )
             continue
         if not isinstance(doc, dict):
+            diagnostics.append(
+                Diagnostic(
+                    code="YAML_SCHEMA_ERROR",
+                    file_path=rel,
+                    node_id="",
+                    message="Expected top-level YAML mapping.",
+                )
+            )
             continue
 
         # Check if Cortex Analyst semantic model YAML
@@ -2061,8 +2077,12 @@ def _extract_workspace_impl(
             continue
 
         for src in doc.get("sources", []) or []:
+            if not isinstance(src, dict):
+                continue
             src_name = str(src.get("name", ""))
             for tbl in src.get("tables", []) or []:
+                if not isinstance(tbl, dict):
+                    continue
                 tbl_name = str(tbl.get("name", ""))
                 sid = f"source:{src_name}.{tbl_name}"
                 nodes[sid] = DataNode(
@@ -2076,6 +2096,8 @@ def _extract_workspace_impl(
                 )
 
         for mdl in doc.get("models", []) or []:
+            if not isinstance(mdl, dict):
+                continue
             m_name = str(mdl.get("name", ""))
             meta = dict(mdl.get("meta") or {})
             cols_meta = {}
@@ -2141,7 +2163,25 @@ def _extract_workspace_impl(
             continue
         try:
             manifest = json.loads(raw_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            diagnostics.append(
+                Diagnostic(
+                    code="MANIFEST_PARSE_ERROR",
+                    file_path=rel,
+                    node_id="",
+                    message=f"Failed to parse manifest JSON: {exc}",
+                )
+            )
+            continue
+        if not isinstance(manifest, dict):
+            diagnostics.append(
+                Diagnostic(
+                    code="MANIFEST_SCHEMA_ERROR",
+                    file_path=rel,
+                    node_id="",
+                    message="Expected top-level manifest JSON object.",
+                )
+            )
             continue
         if isinstance(manifest.get("metadata"), dict) and manifest["metadata"].get("project_name"):
             project_name = str(manifest["metadata"]["project_name"])
@@ -2263,7 +2303,7 @@ def _extract_workspace_impl(
             name_lookup[tbl.qualified_name.lower()] = model_id
             for col in tbl.columns.values():
                 cid = f"col:{tbl.name}.{col.name}"
-                pii_tag = "pii_col" if is_pii_column_name(col.name) else ""
+                is_pii, pii_tag = is_pii_column_name(col.name)
                 nodes[cid] = DataNode(
                     node_id=cid,
                     kind="column",
@@ -2273,8 +2313,8 @@ def _extract_workspace_impl(
                     layer="oltp",
                     file_path=tbl.file_path,
                     data_type=col.data_type,
-                    pii_tag=pii_tag,
-                    unmasked_pii=bool(pii_tag),
+                    pii_tag=pii_tag if is_pii else "",
+                    unmasked_pii=is_pii,
                     metadata={
                         "parent_model": model_id,
                         "nullable": col.nullable,
