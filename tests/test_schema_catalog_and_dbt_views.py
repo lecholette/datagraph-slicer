@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -196,6 +197,409 @@ class Regressions(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_yaml_and_impact(self):
+    def test_skip_dir_pruning_fuzzy_hints_outline_and_recommend_workflow(self):
+        import contextlib
+        import io
+        from datagraph_slicer.cli import main as cli_main
+        from datagraph_slicer.ingestor import AnchorNotFoundError
+        from datagraph_slicer.slicer import build_data_map, slice_semantic_context
+        from datagraph_slicer.store import _scan_workspace_blobs
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / "node_modules" / "pkg").mkdir(parents=True)
+            (root / "node_modules" / "pkg" / "ignored.sql").write_text("select 999")
+            (root / "dbt_packages" / "dep").mkdir(parents=True)
+            (root / "dbt_packages" / "dep" / "ignored2.sql").write_text("select 888")
+            (root / "models").mkdir()
+            (root / "models" / "fact_revenue.sql").write_text("select 1 as revenue_usd")
+
+            blobs = _scan_workspace_blobs(root)
+            self.assertEqual(list(blobs.keys()), ["models/fact_revenue.sql"])
+
+            db_path = root / "graph.sqlite"
+            store = DataGraphStore(db_path)
+            try:
+                store.sync(root)
+                with self.assertRaises(AnchorNotFoundError) as ctx:
+                    store.resolve_anchor("fact_revene")
+                self.assertTrue(any("fact_revenue" in h for h in ctx.exception.hints))
+
+                outline_res = slice_semantic_context(store, ["fact_revenue"], outline=True, fmt="xml")
+                self.assertNotIn("<sql_definition>", outline_res["rendered"])
+
+                map_res = build_data_map(store, recommend_workflow=True)
+                self.assertIn("workflow_recommendation", map_res)
+                self.assertEqual(map_res["workflow_recommendation"]["mode"], "map_then_read")
+                self.assertTrue(map_res["workflow_recommendation"]["bypass_slicer"])
+            finally:
+                store.close()
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cli_main(["slice", "--db", str(db_path), "--max-tokens", "5", "fact_revenue"])
+            self.assertEqual(rc, 2)
+            self.assertIn("rerun: datagraph-slicer slice", err.getvalue())
+            self.assertIn("--max-tokens", err.getvalue())
+
+    def test_route_confidence_sqlglot_capture_scope_and_incremental_cache(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from datagraph_slicer import ingestor
+        from datagraph_slicer.slicer import route_data_prompt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "proj_a" / "models").mkdir(parents=True)
+            (root / "proj_b" / "models").mkdir(parents=True)
+            (root / "proj_a" / "dbt_project.yml").write_text("name: proj_a\n")
+            (root / "proj_b" / "dbt_project.yml").write_text("name: proj_b\n")
+            (root / "proj_a" / "models" / "alpha_orders.sql").write_text("select 1 as n, 10 as order_total")
+            (root / "proj_a" / "models" / "grant_stmt.sql").write_text("GRANT SELECT ON TABLE x TO ROLE y")
+            (root / "proj_b" / "models" / "beta_events.sql").write_text("select 2 as event_id")
+
+            db_path = root / "graph.sqlite"
+            store = DataGraphStore(db_path)
+            stderr_buf = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(stderr_buf):
+                    summary = store.sync(root, scope=["proj_a"])
+                self.assertEqual(summary["project"], "proj_a")
+                self.assertIsNotNone(store.get_node("model:alpha_orders"))
+                self.assertIsNone(store.get_node("model:beta_events"))
+                self.assertNotIn("Falling back to parsing as a 'Command'", stderr_buf.getvalue())
+
+                # Unrelated prompt containing 'n' must not route to 1-char column 'n'
+                r_miss = route_data_prompt(store, "something completely unrelated")
+                self.assertEqual(r_miss["mode"], "view_fallback")
+                self.assertEqual(r_miss["resolved_anchors"], [])
+
+                # Edit one file and verify unchanged file uses file_cache (not re-parsed)
+                (root / "proj_a" / "models" / "gamma_new.sql").write_text("select 3 as gamma_id")
+                orig_parse = ingestor.parse_sql_model_ast
+                parsed_models: list[str] = []
+
+                def _spy_parse(*args, **kwargs):
+                    parsed_models.append(kwargs.get("model_name") or args[1])
+                    return orig_parse(*args, **kwargs)
+
+                with patch.object(ingestor, "parse_sql_model_ast", side_effect=_spy_parse):
+                    store.sync(root, scope=["proj_a"])
+                self.assertIn("gamma_new", parsed_models)
+                self.assertNotIn("alpha_orders", parsed_models)
+            finally:
+                store.close()
+
+    def test_lazy_local_and_github_cli_provider_slicing(self):
+        import hashlib
+        import json
+        from unittest.mock import patch
+        from datagraph_slicer.lazy_slicer import lazy_slice_data_graph
+        from datagraph_slicer.source_provider import GitHubCliProvider, NoOpCache, parse_github_repo
+
+        self.assertEqual(parse_github_repo("https://github.com/org/repo.git"), ("org", "repo"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "models").mkdir()
+            (root / "models" / "stg_orders.sql").write_text("select 1 as order_id, 10 as amount")
+            (root / "models" / "fct_orders.sql").write_text("select order_id, amount from {{ ref('stg_orders') }}")
+            res = lazy_slice_data_graph(["fct_orders"], root=root, no_callers=True, fmt="xml")
+            self.assertEqual(res["coverage"]["provider"], "local")
+            self.assertEqual(res["coverage"]["explored_files"], 2)
+            self.assertIn("stg_orders", res["rendered"])
+
+        # Mocked GitHubCliProvider test (tree + batched graphql blob + gh search code)
+        sql_bytes = b"select 1 as order_id, 25 as revenue_usd"
+        git_sha = hashlib.sha1(f"blob {len(sql_bytes)}\0".encode("ascii") + sql_bytes).hexdigest()
+        head_sha = "a" * 40
+
+        def _fake_run_gh(self, args):
+            if args[:2] == ["api", f"repos/acme/warehouse/commits/HEAD"]:
+                return head_sha
+            if args[:2] == ["api", f"repos/acme/warehouse/git/trees/{head_sha}?recursive=1"]:
+                return json.dumps({
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "models/fct_rev.sql", "sha": git_sha}],
+                })
+            if args[:2] == ["api", "graphql"]:
+                return json.dumps({
+                    "data": {
+                        "repository": {
+                            "f0": {"text": sql_bytes.decode("utf-8"), "byteSize": len(sql_bytes), "isBinary": False}
+                        }
+                    }
+                })
+            if args[:2] == ["search", "code"]:
+                return json.dumps([{"path": "models/fct_rev.sql"}])
+            raise AssertionError(f"unexpected gh args: {args}")
+
+        with patch.object(GitHubCliProvider, "_run_gh", _fake_run_gh):
+            gh_res = lazy_slice_data_graph(
+                ["fct_rev"],
+                repo="acme/warehouse",
+                ref="HEAD",
+                no_cache=True,
+                fmt="json",
+            )
+            self.assertEqual(gh_res["coverage"]["provider"], "github_cli")
+            self.assertEqual(gh_res["coverage"]["repo"], "acme/warehouse")
+            self.assertEqual(gh_res["coverage"]["commit"], head_sha)
+            self.assertIn("revenue_usd", gh_res["rendered"])
+
+    def test_mysql_dialect_indexes_alter_replay_and_unindexed_fk(self):
+        from datagraph_slicer.slicer import slice_semantic_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "001_init.sql").write_text(
+                """
+                CREATE TABLE `users` (
+                  `id` bigint NOT NULL AUTO_INCREMENT,
+                  `email` varchar(255) NOT NULL,
+                  PRIMARY KEY (`id`),
+                  UNIQUE KEY `uq_users_email` (`email`)
+                ) ENGINE=InnoDB;
+
+                CREATE TABLE `orders` (
+                  `id` bigint NOT NULL AUTO_INCREMENT,
+                  `user_id` bigint NOT NULL,
+                  `legacy_col` varchar(32),
+                  PRIMARY KEY (`id`),
+                  CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+                ) ENGINE=InnoDB;
+                """
+            )
+            (root / "002_alter.sql").write_text(
+                """
+                ALTER TABLE `orders`
+                  ADD COLUMN `status` varchar(32) NOT NULL,
+                  DROP COLUMN `legacy_col`;
+                """
+            )
+
+            store = DataGraphStore(root / "graph.sqlite")
+            try:
+                store.sync(root, dialect="mysql")
+                orders = store.get_node("model:orders")
+                self.assertIsNotNone(orders)
+                self.assertEqual(orders.metadata["dialect"], "mysql")
+                self.assertIsNone(store.get_node("col:orders.legacy_col"))
+                self.assertIsNotNone(store.get_node("col:orders.status"))
+                self.assertEqual(orders.metadata["foreign_keys"][0]["on_delete"], "CASCADE")
+
+                diags = [d["code"] for d in store.list_diagnostics()]
+                self.assertIn("MYSQL_UNINDEXED_FK", diags)
+
+                sl_users = slice_semantic_context(store, ["users"], max_tokens=2000, fmt="xml")
+                self.assertIn('<index name="uq_users_email" columns="email" unique="true" />', sl_users["rendered"])
+
+                sl_orders = slice_semantic_context(store, ["orders"], max_tokens=2000, fmt="xml")
+                self.assertIn("<unindexed_foreign_keys>", sl_orders["rendered"])
+                self.assertIn("MySQL OLTP table", sl_orders["rendered"])
+                self.assertNotIn("<verified_queries>", sl_orders["rendered"])
+                self.assertNotIn("dbt_warehouse.", sl_orders["rendered"])
+            finally:
+                store.close()
+
+    def test_wide_upstream_columns_capped_and_empty_verified_queries_omitted(self):
+        from datagraph_slicer.slicer import slice_semantic_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cols_sql = ", ".join(f"col_{i}" for i in range(1, 21))
+            (root / "wide_base.sql").write_text(
+                f"select 1 as id, {cols_sql} from raw_src"
+            )
+            (root / "downstream_mart.sql").write_text(
+                "select id, col_1 from {{ ref('wide_base') }}"
+            )
+            store = DataGraphStore(root / "graph.sqlite")
+            try:
+                store.sync(root)
+                sl = slice_semantic_context(store, ["downstream_mart"], max_tokens=2000, fmt="xml")
+                rendered = sl["rendered"]
+                self.assertIn("(+9 more)", rendered)
+                self.assertNotIn("<verified_queries>", rendered)
+            finally:
+                store.close()
+
+    def test_lazy_root_resolves_cross_directory_sources_yml(self):
+        from datagraph_slicer.lazy_slicer import lazy_slice_data_graph
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "dbt_project.yml").write_text("name: warehouse\n")
+            (root / "models" / "sources").mkdir(parents=True)
+            (root / "models" / "sources" / "sources.yml").write_text(
+                """
+version: 2
+sources:
+  - name: raw_audit
+    tables:
+      - name: login_history
+        columns:
+          - name: event_id
+          - name: user_name
+"""
+            )
+            (root / "models" / "marts").mkdir(parents=True)
+            (root / "models" / "marts" / "unrelated_history.sql").write_text(
+                "select 1 as query_id, 'x' as query_text"
+            )
+            (root / "models" / "marts" / "audit_logins.sql").write_text(
+                "select event_id, user_name from {{ source('raw_audit', 'login_history') }}"
+            )
+
+            res = lazy_slice_data_graph(["audit_logins"], root=root, no_callers=True, max_tokens=2000, fmt="xml")
+            self.assertIn("models/sources/sources.yml", res["rendered"])
+
+    def test_upstream_dependency_flags_fanout_risk_when_grain_differs(self):
+        from datagraph_slicer.slicer import slice_semantic_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "schema.yml").write_text(
+                """
+version: 2
+models:
+  - name: orders
+    columns:
+      - name: order_id
+        tests: [unique, not_null]
+      - name: customer_id
+  - name: customer_summary
+    columns:
+      - name: customer_id
+        tests: [unique, not_null]
+  - name: customer_joined
+    columns:
+      - name: customer_id
+        tests: [unique, not_null]
+"""
+            )
+            (root / "orders.sql").write_text("select 1 as order_id, 10 as customer_id")
+            (root / "customer_summary.sql").write_text(
+                "select o.customer_id, count(*) as order_cnt from {{ ref('orders') }} o group by 1"
+            )
+            (root / "customer_joined.sql").write_text(
+                "select c.customer_id, o.order_id from {{ ref('customer_summary') }} c left join {{ ref('orders') }} o on c.customer_id = o.customer_id"
+            )
+            store = DataGraphStore(root / "graph.sqlite")
+            try:
+                store.sync(root)
+                sl_agg = slice_semantic_context(store, ["customer_summary"], max_tokens=2000, fmt="xml")
+                self.assertIn('grain_change="aggregated"', sl_agg["rendered"])
+                self.assertNotIn('fan_out_risk="true"', sl_agg["rendered"])
+
+                sl_join = slice_semantic_context(store, ["customer_joined"], max_tokens=2000, fmt="xml")
+                self.assertIn('fan_out_risk="true"', sl_join["rendered"])
+            finally:
+                store.close()
+
+    def test_cte_scope_decoupled_from_sql_filters_and_lossless_hybrid(self):
+        from datagraph_slicer.slicer import render_slice_output, slice_semantic_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "m1.sql").write_text("with branch_a as (select id from raw_tbl where kind = 'A') select id from branch_a")
+            (root / "m2.sql").write_text("with renamed_a as (select id from raw_tbl where kind = 'A') select id from renamed_a")
+            store = DataGraphStore(root / "graph.sqlite")
+            try:
+                store.sync(root)
+                n1 = store.get_node("model:m1")
+                n2 = store.get_node("model:m2")
+                self.assertEqual(n1.filters, n2.filters)
+                self.assertEqual(n1.filters, ("kind = 'A'",))
+                sl = slice_semantic_context(store, ["m1"], max_tokens=2000, fmt="xml")
+                self.assertIn("[branch_a] kind = 'A'", sl["rendered"])
+            finally:
+                store.close()
+
+        # Lossless + XML-escaped hybrid column rendering when both type and expr exist
+        payload = {
+            "metric": "m",
+            "domain": "marts",
+            "target_measure": {"name": "m", "grain": "id", "formula": "TABLE m (1 columns)"},
+            "columns": [{"name": "net", "type": "NUMBER", "expr": "CASE WHEN x < 0 THEN 0 ELSE gross - tax END"}],
+            "upstream_dependencies": {"views": [], "tables": []},
+        }
+        hyb = render_slice_output(payload, fmt="hybrid", max_tokens=2000)
+        self.assertIn("net: NUMBER = CASE WHEN x &lt; 0 THEN 0 ELSE gross - tax END", hyb)
+
+    def test_wide_upstream_prioritizes_referenced_columns(self):
+        from datagraph_slicer.slicer import slice_semantic_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cols_sql = ", ".join(f"col_{i}" for i in range(1, 26))
+            (root / "wide_src.sql").write_text(f"select 1 as id, {cols_sql} from raw_tbl")
+            (root / "consumer.sql").write_text("select id, col_22 from {{ ref('wide_src') }}")
+            store = DataGraphStore(root / "graph.sqlite")
+            try:
+                store.sync(root)
+                sl = slice_semantic_context(store, ["consumer"], max_tokens=2000, fmt="xml")
+                up_cols_str = sl["upstream_dependencies"]["tables"][0]["columns"]
+                self.assertIn("col_22", up_cols_str)
+            finally:
+                store.close()
+
+    def test_cte_filters_are_scoped_in_model_critical_invariant(self):
+        from datagraph_slicer.slicer import slice_semantic_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "branched.sql").write_text(
+                """
+                with branch_a as (
+                    select id from raw_tbl where kind = 'A'
+                ),
+                branch_b as (
+                    select id from raw_tbl where NOT kind = 'A'
+                )
+                select id from branch_a
+                union all
+                select id from branch_b
+                """
+            )
+            store = DataGraphStore(root / "graph.sqlite")
+            try:
+                store.sync(root)
+                sl = slice_semantic_context(store, ["branched"], max_tokens=2000, fmt="xml")
+                self.assertIn("[branch_a]", sl["rendered"])
+                self.assertIn("[branch_b]", sl["rendered"])
+            finally:
+                store.close()
+
+    def test_hybrid_format_compacts_columns_and_indexes(self):
+        from datagraph_slicer.slicer import slice_semantic_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "schema.sql").write_text(
+                """
+                CREATE TABLE users (
+                  id bigint NOT NULL,
+                  email varchar(255) NOT NULL,
+                  PRIMARY KEY (id),
+                  UNIQUE KEY uq_email (email)
+                ) ENGINE=InnoDB;
+                """
+            )
+            store = DataGraphStore(root / "graph.sqlite")
+            try:
+                store.sync(root, dialect="mysql")
+                sl = slice_semantic_context(store, ["users"], max_tokens=2000, fmt="hybrid")
+                rendered = sl["rendered"]
+                self.assertIn("<semantic_slice", rendered)
+                self.assertIn("email: varchar(255)", rendered)
+                self.assertIn("UNIQUE uq_email(email)", rendered)
+                self.assertNotIn("<column name=", rendered)
+                self.assertNotIn("<index name=", rendered)
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,6 +9,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import shlex
+import sqlite3
+import stat
 import sys
 import tempfile
 
@@ -17,7 +21,8 @@ from .catalog import load_schema_catalog, validate_target_identifier
 from .delta import compute_data_delta
 from .flow import trace_flow
 from .impact import compute_impact
-from .ingestor import DataGraphError
+from .ingestor import AnchorNotFoundError, DataGraphError, InvalidBudgetError, StaleSnapshotError
+from .lazy_slicer import lazy_slice_data_graph
 from .slicer import build_data_map, route_data_prompt, slice_semantic_context
 from .store import DataGraphStore
 from .validator import build_migration_slice, validate_cortex_yaml, validate_semantic_view_ddl
@@ -47,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("workspace", nargs="?", default=".", help="Path to dbt/warehouse workspace root (default: .)")
     p_sync.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
     p_sync.add_argument("--revision", default=None, help="Optional git revision to index")
+    p_sync.add_argument("--scope", action="append", default=[], help="Optional workspace-relative subdirectory scope(s) to index")
+    p_sync.add_argument("--dialect", choices=("auto", "snowflake", "mysql"), default="auto", help="SQL dialect adapter (default: auto)")
     p_sync.add_argument("--format", choices=("json", "markdown"), default="markdown")
 
     # 2. slice
@@ -58,10 +65,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
     p_slice.add_argument("--max-tokens", type=int, default=800, help="Token budget for slice output (default: 800)")
     p_slice.add_argument("--purpose", choices=("default", "migration"), default="default", help="Emit a migration slice when --purpose migration is set")
-    p_slice.add_argument("--format", choices=("xml", "json", "markdown"), default="xml")
+    p_slice.add_argument("--format", choices=("xml", "hybrid", "json", "markdown"), default="xml")
     p_slice.add_argument("--include-dimensions", action="store_true", help="Include dimension definitions")
     p_slice.add_argument("--strict-anchors", action="store_true", help="Raise AmbiguousAnchorError when unqualified anchor matches multiple views/models")
+    p_slice.add_argument("--outline", action="store_true", help="Structure-only slice (omit SQL bodies, CTE bodies, and sample rows)")
     p_slice.add_argument("--snapshot", action="store_true", help="Read indexed snapshot without freshness check")
+    p_slice.add_argument("--root", default=None, help="Lazy target-seeded slice from local directory without upfront sync")
+    p_slice.add_argument("--repo", default=None, help="Lazy target-seeded slice directly from GitHub repo (owner/name) via gh CLI")
+    p_slice.add_argument("--ref", default=None, help="Git ref/commit SHA for --root or --repo (default: HEAD for --repo)")
+    p_slice.add_argument("--source-mode", choices=("auto", "local", "remote"), default="auto", help="Source provider mode when --root/--repo are passed")
+    p_slice.add_argument("--cache-dir", default=None, help="Override GitHub tree/blob cache directory")
+    p_slice.add_argument("--no-cache", action="store_true", help="Disable persistent GitHub tree/blob cache")
+    p_slice.add_argument("--refresh-cache", action="store_true", help="Bypass cached GitHub tree/blobs and refetch")
+    p_slice.add_argument("--max-files", type=int, default=40, help="Max files to fetch in lazy --root/--repo mode")
+    p_slice.add_argument("--max-hops", type=int, default=2, help="Max ref traversal hops in lazy --root/--repo mode")
+    p_slice.add_argument("--no-callers", action="store_true", help="Skip downstream grep/gh-search caller discovery in lazy mode")
+    p_slice.add_argument("--dialect", choices=("auto", "snowflake", "mysql"), default="auto", help="SQL dialect adapter for lazy --root/--repo mode (default: auto)")
 
     # 3. flow
     p_flow = sub.add_parser("flow", help="Trace column-level CTE lineage or run comparative RCA between two marts/views")
@@ -115,6 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--db", "--database", dest="db", default=None, help="SQLite database path")
     p_map.add_argument("--max-tokens", type=int, default=2000)
     p_map.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    p_map.add_argument("--recommend-workflow", action="store_true", help="Include warehouse scale & slice-vs-read workflow recommendation")
     p_map.add_argument("--snapshot", action="store_true")
 
     # 7. route
@@ -155,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "sync":
             db_path = _resolve_db_path(args.db)
             with DataGraphStore(db_path, read_only=False) as store:
-                summary = store.sync(args.workspace, revision=args.revision)
+                summary = store.sync(args.workspace, revision=args.revision, scope=args.scope, dialect=args.dialect)
             if args.format == "json":
                 print(json.dumps(summary, indent=2))
             else:
@@ -170,6 +190,36 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "slice":
+            if args.root or args.repo:
+                targets = [
+                    *[f"metric:{m}" for m in args.metric],
+                    *[f"view:{v}" for v in args.view],
+                    *[f"table:{t}" for t in args.table],
+                    *args.anchors,
+                ]
+                if not targets:
+                    raise DataGraphError("slice requires at least one --metric, --view, --table, or positional anchor")
+                res = lazy_slice_data_graph(
+                    targets,
+                    root=args.root,
+                    repo=args.repo,
+                    ref=args.ref,
+                    source_mode=args.source_mode,
+                    cache_dir=args.cache_dir,
+                    no_cache=args.no_cache,
+                    refresh_cache=args.refresh_cache,
+                    max_files=args.max_files,
+                    max_hops=args.max_hops,
+                    no_callers=args.no_callers,
+                    max_tokens=args.max_tokens,
+                    fmt=args.format,
+                    include_dimensions=args.include_dimensions,
+                    strict_anchors=args.strict_anchors,
+                    outline=args.outline,
+                    dialect=args.dialect,
+                )
+                print(res["rendered"])
+                return 0
             db_path = _resolve_db_path(args.db)
             if args.purpose == "migration":
                 with DataGraphStore(db_path, read_only=True) as store:
@@ -198,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
                     fmt=args.format,
                     include_dimensions=args.include_dimensions,
                     strict_anchors=args.strict_anchors,
+                    outline=args.outline,
                     check_freshness=not args.snapshot,
                 )
             print(res["rendered"])
@@ -277,11 +328,21 @@ def main(argv: list[str] | None = None) -> int:
                     max_tokens=args.max_tokens,
                     fmt=args.format,
                     check_freshness=not args.snapshot,
+                    recommend_workflow=args.recommend_workflow,
                 )
             if args.format == "json":
                 print(json.dumps(res, indent=2))
             else:
                 lines = [f"# DataGraph Warehouse Map (tokens: ~{res['tokens']})"]
+                rec = res.get("workflow_recommendation")
+                if rec:
+                    lines.append(
+                        f"- **Workflow Recommendation**: `{rec['mode']}` "
+                        f"(bypass_slicer=`{str(rec['bypass_slicer']).lower()}`, "
+                        f"files={rec['files_indexed']}, loc={rec['total_loc']}, "
+                        f"models={rec['models']}, semantic_views={rec['semantic_views']}, "
+                        f"measures={rec['measures']}, unmasked_pii={rec['unmasked_pii_count']})"
+                    )
                 for item in res["items"]:
                     lines.append(
                         f"- `{item['node_id']}` ({item['kind']}, domain=`{item['domain']}`, "
@@ -360,7 +421,37 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"[{d['severity'].upper()}] {d['code']} ({d['file_path']}): {d['message']}")
             return 0 if all_valid else 1
 
-    except DataGraphError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (DataGraphError, OSError, sqlite3.Error) as exc:
+        message = f"datagraph-slicer: {type(exc).__name__}: {exc}\n"
+        hints: list[str] = []
+        if isinstance(exc, StaleSnapshotError) and "--snapshot" not in str(exc):
+            hints.append(
+                "hint: for files you did not edit, add --snapshot to read the indexed bytes; re-run sync for files you edited"
+            )
+        elif isinstance(exc, AnchorNotFoundError):
+            rev = getattr(exc, "snapshot_revision", "")
+            if rev:
+                hints.append(
+                    f"hint: a model or metric added on a branch may be absent from a base-commit DB (recorded revision: {rev})"
+                )
+        elif isinstance(exc, InvalidBudgetError) and (
+            needed := re.search(r"at least (\d+) tokens", str(exc))
+        ):
+            rerun: list[str] = []
+            skip = False
+            for token in sys.argv[1:] if argv is None else argv:
+                if skip:
+                    skip = False
+                elif token == "--max-tokens":
+                    skip = True
+                elif not token.startswith("--max-tokens="):
+                    rerun.append(token)
+            hints.append("rerun: " + shlex.join(["datagraph-slicer", *rerun, "--max-tokens", needed[1]]))
+        elif isinstance(exc, sqlite3.OperationalError) and "unable to open database file" in str(exc):
+            db_p = _resolve_db_path(getattr(args, "db", None))
+            exists = db_p.exists()
+            parent_writable = db_p.parent.is_dir() and os.access(db_p.parent, os.W_OK)
+            hints.append(f"hint: database {db_p}; exists={exists}, parent_writable={parent_writable}")
+        sys.stderr.write(message + "".join(line + "\n" for line in hints))
         return 2
     return 0

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import difflib
 import hashlib
 import json
 import os
@@ -25,7 +26,7 @@ from .ingestor import (
 )
 
 # Increment whenever extraction semantics change so unchanged source files are reindexed.
-EXTRACTION_VERSION = "3"
+EXTRACTION_VERSION = "4"
 
 
 def _git_env() -> dict[str, str]:
@@ -38,7 +39,25 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _read_git_revision_blobs(root: Path, revision: str) -> dict[str, bytes]:
+def _normalize_scopes(scope: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    if not scope:
+        return ()
+    cleaned = [s.strip().strip("/").replace("\\", "/") for s in scope if s and s.strip()]
+    return tuple(sorted(dict.fromkeys(cleaned)))
+
+
+def _matches_scope(rel: str, scopes: tuple[str, ...]) -> bool:
+    if not scopes:
+        return True
+    return any(rel == s or rel.startswith(f"{s}/") for s in scopes)
+
+
+def _read_git_revision_blobs(
+    root: Path,
+    revision: str,
+    *,
+    scope: tuple[str, ...] = (),
+) -> dict[str, bytes]:
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "ls-tree", "-r", "-z", revision],
@@ -57,7 +76,7 @@ def _read_git_revision_blobs(root: Path, revision: str) -> dict[str, bytes]:
             continue
         meta_part, _, rel_bytes = entry.partition(b"\t")
         rel = rel_bytes.decode("utf-8", errors="replace")
-        if not (rel.endswith((".sql", ".ddl", ".yml", ".yaml", "manifest.json")) or rel.lower().endswith("ddl.csv")):
+        if not _is_indexed_relpath(rel) or not _matches_scope(rel, scope):
             continue
         parts = meta_part.decode("ascii", errors="ignore").split()
         if len(parts) < 3 or parts[1] != "blob":
@@ -73,19 +92,31 @@ def _read_git_revision_blobs(root: Path, revision: str) -> dict[str, bytes]:
     return blobs
 
 
-def _scan_workspace_blobs(root: Path) -> dict[str, bytes]:
+_SKIP_DIRS = frozenset({".venv", "venv", "__pycache__", "node_modules", "dbt_packages", ".git", "build", "dist"})
+
+
+def _is_indexed_relpath(rel: str) -> bool:
+    return rel.endswith((".sql", ".ddl", ".yml", ".yaml", "manifest.json")) or rel.lower().endswith("ddl.csv")
+
+
+def _scan_workspace_blobs(
+    root: Path,
+    *,
+    scope: tuple[str, ...] = (),
+) -> dict[str, bytes]:
     file_blobs: dict[str, bytes] = {}
-    for p in sorted(root.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(root).as_posix()
-        if any(
-            part.startswith(".") or part in {".venv", "venv", "__pycache__", "node_modules", "dbt_packages"}
-            for part in Path(rel).parts
-        ):
-            continue
-        if rel.endswith((".sql", ".ddl", ".yml", ".yaml", "manifest.json")) or rel.lower().endswith("ddl.csv"):
-            file_blobs[rel] = p.read_bytes()
+    root_resolved = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS
+        )
+        dir_rel = Path(dirpath).relative_to(root_resolved)
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            rel = (dir_rel / fname).as_posix() if dir_rel != Path(".") else fname
+            if _is_indexed_relpath(rel) and _matches_scope(rel, scope):
+                file_blobs[rel] = (Path(dirpath) / fname).read_bytes()
     return file_blobs
 
 
@@ -190,6 +221,12 @@ class DataGraphStore:
                     message TEXT NOT NULL,
                     line INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS file_cache (
+                    path TEXT PRIMARY KEY,
+                    cache_key TEXT NOT NULL,
+                    extraction_version TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
                 """
             )
 
@@ -197,13 +234,26 @@ class DataGraphStore:
         active_db = self._snapshot_conns[-1] if self._snapshot_conns else self.db
         return list(active_db.execute(sql, params).fetchall())
 
-    def sync(self, workspace_root: str | Path, *, revision: str | None = None) -> dict[str, Any]:
+    def sync(
+        self,
+        workspace_root: str | Path,
+        *,
+        revision: str | None = None,
+        scope: list[str] | tuple[str, ...] | None = None,
+        dialect: str = "auto",
+    ) -> dict[str, Any]:
         t0 = monotonic()
         root = Path(workspace_root).resolve()
         if not root.is_dir():
             raise DataGraphError(f"workspace directory not found: {root}")
 
-        file_blobs = _read_git_revision_blobs(root, revision) if revision else _scan_workspace_blobs(root)
+        scopes = _normalize_scopes(scope)
+        scope_key = ",".join(scopes)
+        file_blobs = (
+            _read_git_revision_blobs(root, revision, scope=scopes)
+            if revision
+            else _scan_workspace_blobs(root, scope=scopes)
+        )
         new_shas = {
             rel: hashlib.sha256(raw).hexdigest()
             for rel, raw in file_blobs.items()
@@ -252,7 +302,23 @@ class DataGraphStore:
                 "elapsed_ms": elapsed_ms,
             }
 
-        extraction = extract_workspace(root, file_blobs=file_blobs)
+        existing_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+        for cr in self.rows(
+            "SELECT path, cache_key, payload_json FROM file_cache WHERE extraction_version = ?",
+            (EXTRACTION_VERSION,),
+        ):
+            p = str(cr["path"])
+            if p in file_blobs:
+                with contextlib.suppress(Exception):
+                    existing_cache[p] = (str(cr["cache_key"]), json.loads(cr["payload_json"]))
+        updated_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+        extraction = extract_workspace(
+            root,
+            file_blobs=file_blobs,
+            dialect=dialect,
+            file_cache=existing_cache,
+            updated_cache_out=updated_cache,
+        )
 
         with self.db:
             self.db.execute("DELETE FROM files")
@@ -261,6 +327,25 @@ class DataGraphStore:
             self.db.execute("DELETE FROM verified_queries")
             self.db.execute("DELETE FROM diagnostics")
             self.db.execute("DELETE FROM meta")
+            self.db.execute("DELETE FROM file_cache WHERE extraction_version != ?", (EXTRACTION_VERSION,))
+            removed_paths = [p for p in old_shas if p not in new_shas]
+            if removed_paths:
+                self.db.executemany("DELETE FROM file_cache WHERE path = ?", [(p,) for p in removed_paths])
+            if updated_cache:
+                self.db.executemany(
+                    """
+                    INSERT INTO file_cache(path, cache_key, extraction_version, payload_json)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET
+                        cache_key = excluded.cache_key,
+                        extraction_version = excluded.extraction_version,
+                        payload_json = excluded.payload_json
+                    """,
+                    [
+                        (p, ck, EXTRACTION_VERSION, json.dumps(pl))
+                        for p, (ck, pl) in updated_cache.items()
+                    ],
+                )
 
             self.db.executemany(
                 "INSERT INTO meta(key, value) VALUES (?, ?)",
@@ -423,7 +508,9 @@ class DataGraphStore:
             str(row["path"]): str(row["sha256"])
             for row in self.rows("SELECT path, sha256 FROM files")
         }
-        current_blobs = _scan_workspace_blobs(root)
+        raw_scope = meta_rows.get("scope", "")
+        scopes = tuple(s for s in raw_scope.split(",") if s)
+        current_blobs = _scan_workspace_blobs(root, scope=scopes)
         for rel, sha in indexed_files.items():
             if rel not in current_blobs:
                 raise StaleSnapshotError(
@@ -530,14 +617,34 @@ class DataGraphStore:
                     candidates.append(m_row)
 
         if not candidates:
-            all_names = [
-                str(r["qualified_name"])
-                for r in self.rows(
-                    "SELECT qualified_name FROM nodes WHERE kind IN ('measure', 'semantic_view', 'model', 'source')"
-                )
-            ]
-            hints = [n for n in all_names if short_leaf.lower() in n.lower()] or all_names[:6]
-            raise AnchorNotFoundError(anchor, hints)
+            all_rows = self.rows(
+                "SELECT name, qualified_name FROM nodes WHERE kind IN ('measure', 'semantic_view', 'model', 'source')"
+            )
+            all_names = [str(r["qualified_name"]) for r in all_rows]
+            exact_leaf = next(
+                (str(r["qualified_name"]) for r in all_rows if str(r["name"]).lower() == short_leaf.lower()),
+                "",
+            )
+            substr_hints = [n for n in all_names if short_leaf.lower() in n.lower()]
+            lower_to_qual: dict[str, str] = {}
+            for r in all_rows:
+                q = str(r["qualified_name"])
+                lower_to_qual.setdefault(q.lower(), q)
+                lower_to_qual.setdefault(str(r["name"]).lower(), q)
+            fuzzy_keys = difflib.get_close_matches(
+                short_leaf.lower(), list(lower_to_qual.keys()), n=6, cutoff=0.55
+            )
+            fuzzy_hints = [lower_to_qual[k] for k in fuzzy_keys]
+            hints = list(dict.fromkeys([*substr_hints, *fuzzy_hints]))[:6] or all_names[:6]
+            rev_rows = self.rows("SELECT value FROM meta WHERE key = 'revision'")
+            rev = str(rev_rows[0]["value"]) if rev_rows else ""
+            snap_rev = rev if rev and rev != "WORKING_TREE" else ""
+            raise AnchorNotFoundError(
+                anchor,
+                hints,
+                exact_leaf_match=exact_leaf,
+                snapshot_revision=snap_rev,
+            )
 
         nodes = [self._row_to_node(r) for r in candidates]
         if preferred_kinds:

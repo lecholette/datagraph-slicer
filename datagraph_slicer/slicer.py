@@ -499,6 +499,7 @@ def slice_semantic_context(
     include_dimensions: bool = False,
     check_freshness: bool = False,
     strict_anchors: bool = False,
+    outline: bool = False,
 ) -> dict[str, Any]:
     """Slice bounded semantic context for one or more metrics/views/tables within max_tokens."""
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
@@ -511,6 +512,17 @@ def slice_semantic_context(
             include_dimensions=include_dimensions,
             strict_anchors=strict_anchors,
         )
+
+        if outline:
+            for s in slices:
+                s.pop("sql_definition", None)
+                s.pop("sample_row", None)
+                s.pop("ctes", None)
+                if "columns" in s:
+                    s["columns"] = [
+                        {"name": c["name"], "expr": "", "type": c.get("type", "")}
+                        for c in s["columns"]
+                    ]
 
         primary = slices[0] if len(slices) == 1 else {"slices": slices, "metric": ",".join(targets)}
         rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
@@ -732,14 +744,40 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
                 up_node = store.get_node(sid)
                 if up_node:
                     up_cols = [str(cr["name"]) for cr in _query_node_columns(store, up_node)]
+                    up_key = up_node.primary_key or up_node.grain or ""
+                    target_grain = (node.grain or node.primary_key or "").strip().lower()
+                    is_mysql_node = node.metadata.get("dialect") == "mysql" or node.domain == "mysql"
                     entry: dict[str, Any] = {
                         "name": up_node.name,
-                        "key": up_node.primary_key or up_node.grain or "",
+                        "key": up_key,
                         "file": up_node.file_path,
                         "hop": hop + 1,
                     }
+                    if not is_mysql_node and target_grain and up_key and up_key.strip().lower() != target_grain:
+                        sql_txt = node.sql_text or ""
+                        has_group_by = bool(re.search(r"\bgroup\s+by\b", sql_txt, re.IGNORECASE))
+                        has_left_join = bool(re.search(r"\bleft\s+join\b", sql_txt, re.IGNORECASE))
+                        if has_group_by and not has_left_join:
+                            entry["grain_change"] = "aggregated"
+                        else:
+                            entry["fan_out_risk"] = "true"
                     if up_cols:
-                        entry["columns"] = ", ".join(up_cols)
+                        if len(up_cols) > 15:
+                            key_set = [
+                                k.strip()
+                                for k in (up_node.primary_key or up_node.grain or "").split(",")
+                                if k.strip() and k.strip() in up_cols
+                            ]
+                            sql_idents = {
+                                tok.lower()
+                                for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", node.sql_text or "")
+                            }
+                            ref_cols = [c for c in up_cols if c.lower() in sql_idents]
+                            head_cols = list(dict.fromkeys([*key_set, *ref_cols[:12], *up_cols[:12]]))[:14]
+                            rem = len(up_cols) - len(head_cols)
+                            entry["columns"] = ", ".join(head_cols) + (f" (+{rem} more)" if rem > 0 else "")
+                        else:
+                            entry["columns"] = ", ".join(up_cols)
                     up_tables.append(entry)
                     next_frontier.append(sid)
         frontier = next_frontier
@@ -758,6 +796,9 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
             c_entry["expr"] = ""
         cols_payload.append(c_entry)
 
+    is_mysql = node.metadata.get("dialect") == "mysql" or node.domain == "mysql"
+    default_invariant = "MySQL OLTP table" if is_mysql else "Governed dbt model"
+    display_filters = node.metadata.get("scoped_filters") or node.filters
     res: dict[str, Any] = {
         "metric": node.name,
         "domain": node.domain or node.layer or "warehouse",
@@ -767,7 +808,7 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
             "grain": node.grain,
             "formula": f"TABLE {node.qualified_name} ({len(col_rows)} columns)",
             "additivity": "unknown",
-            "critical_invariant": "; ".join(node.filters) if node.filters else "Governed dbt model",
+            "critical_invariant": "; ".join(display_filters) if display_filters else default_invariant,
             "derived_invariants": all_invariants[:8],
         },
         "columns": cols_payload,
@@ -778,6 +819,10 @@ def _build_view_or_model_slice(store: DataGraphStore, node: DataNode) -> dict[st
         },
         "verified_queries": [],
     }
+    if node.metadata.get("indexes"):
+        res["indexes"] = node.metadata["indexes"]
+    if node.metadata.get("unindexed_foreign_keys"):
+        res["unindexed_foreign_keys"] = node.metadata["unindexed_foreign_keys"]
     if node.metadata.get("sample_row"):
         res["sample_row"] = node.metadata["sample_row"]
     if not node.metadata.get("ddl_table") and node.sql_text and len(node.sql_text) <= 2000:
@@ -812,9 +857,11 @@ def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens
         return "\n".join(lines)
 
     if "slices" in payload:
-        blocks = [render_slice_output(s, fmt="xml", max_tokens=max_tokens) for s in payload["slices"]]
+        sub_fmt = "hybrid" if fmt == "hybrid" else "xml"
+        blocks = [render_slice_output(s, fmt=sub_fmt, max_tokens=max_tokens) for s in payload["slices"]]
         return "<semantic_slices>\n" + "\n".join(blocks) + "\n</semantic_slices>"
 
+    is_hybrid = fmt == "hybrid"
     tm = payload.get("target_measure", {})
     file_attr = f' file={_xml_attr(payload["file_path"])}' if payload.get("file_path") else ""
     lines = [
@@ -832,10 +879,36 @@ def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens
     if payload.get("columns"):
         lines.append("  <columns>")
         for c in payload["columns"]:
-            type_attr = f' type={_xml_attr(c["type"])}' if c.get("type") else ""
-            expr_attr = f' expr={_xml_attr(c["expr"])}' if c.get("expr") and c["expr"] != c["name"] else ""
-            lines.append(f'    <column name={_xml_attr(c["name"])}{type_attr}{expr_attr} />')
+            if is_hybrid:
+                line = _xml_escape(str(c["name"]))
+                if c.get("type"):
+                    line += f': {_xml_escape(str(c["type"]))}'
+                if c.get("expr") and c["expr"] != c["name"]:
+                    line += f' = {_xml_escape(str(c["expr"]))}'
+                lines.append(f"    {line}")
+            else:
+                type_attr = f' type={_xml_attr(c["type"])}' if c.get("type") else ""
+                expr_attr = f' expr={_xml_attr(c["expr"])}' if c.get("expr") and c["expr"] != c["name"] else ""
+                lines.append(f'    <column name={_xml_attr(c["name"])}{type_attr}{expr_attr} />')
         lines.append("  </columns>")
+    if payload.get("indexes"):
+        lines.append("  <indexes>")
+        for ix in payload["indexes"]:
+            cols_str = ", ".join(ix.get("columns", []))
+            if is_hybrid:
+                prefix = "UNIQUE " if ix.get("unique") else ""
+                lines.append(f'    {prefix}{ix.get("name", "")}({cols_str})')
+            else:
+                uniq_str = "true" if ix.get("unique") else "false"
+                lines.append(
+                    f'    <index name={_xml_attr(ix.get("name", ""))} columns={_xml_attr(cols_str)} unique="{uniq_str}" />'
+                )
+        lines.append("  </indexes>")
+    if payload.get("unindexed_foreign_keys"):
+        lines.append("  <unindexed_foreign_keys>")
+        for ufk in payload["unindexed_foreign_keys"]:
+            lines.append(f'    <foreign_key>{_xml_escape(str(ufk))}</foreign_key>')
+        lines.append("  </unindexed_foreign_keys>")
     if payload.get("sample_row"):
         lines.append(f'  <sample_row>{_xml_escape(json.dumps(payload["sample_row"]))}</sample_row>')
     if payload.get("sql_definition"):
@@ -849,20 +922,64 @@ def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens
         extra_attrs = ""
         if t.get("file"):
             extra_attrs += f' file={_xml_attr(t["file"])}'
+        if t.get("fan_out_risk"):
+            extra_attrs += f' fan_out_risk={_xml_attr(t["fan_out_risk"])}'
+        if t.get("grain_change"):
+            extra_attrs += f' grain_change={_xml_attr(t["grain_change"])}'
         if t.get("columns"):
             extra_attrs += f' columns={_xml_attr(t["columns"])}'
         lines.append(
             f'    <table name={_xml_attr(t.get("name", ""))} key={_xml_attr(t.get("key", ""))}{extra_attrs} />'
         )
     lines.append("  </upstream_dependencies>")
-    lines.append("  <verified_queries>")
-    for q in payload.get("verified_queries", []):
-        lines.append(
-            f'    <query question={_xml_attr(q.get("question", ""))}>{_xml_escape(q.get("sql", ""))}</query>'
-        )
-    lines.append("  </verified_queries>")
+    if payload.get("verified_queries"):
+        lines.append("  <verified_queries>")
+        for q in payload["verified_queries"]:
+            lines.append(
+                f'    <query question={_xml_attr(q.get("question", ""))}>{_xml_escape(q.get("sql", ""))}</query>'
+            )
+        lines.append("  </verified_queries>")
     lines.append("</semantic_slice>")
     return "\n".join(lines)
+
+
+def _compute_scale_recommendation(store: DataGraphStore) -> dict[str, Any]:
+    file_rows = store.rows("SELECT COUNT(*) AS n, COALESCE(SUM(loc), 0) AS total_loc FROM files")
+    files_indexed = int(file_rows[0]["n"]) if file_rows else 0
+    total_loc = int(file_rows[0]["total_loc"]) if file_rows else 0
+    kind_counts = {
+        str(r["kind"]): int(r["n"])
+        for r in store.rows("SELECT kind, COUNT(*) AS n FROM nodes GROUP BY kind")
+    }
+    models = kind_counts.get("model", 0)
+    semantic_views = kind_counts.get("semantic_view", 0)
+    measures = kind_counts.get("measure", 0)
+    unmasked_pii = int(
+        store.rows("SELECT COUNT(*) AS n FROM nodes WHERE unmasked_pii = 1")[0]["n"]
+    )
+    large_models: list[str] = []
+    for r in store.rows("SELECT qualified_name, sql_text FROM nodes WHERE kind = 'model'"):
+        sql_lines = len((r["sql_text"] or "").splitlines())
+        if sql_lines >= 150:
+            large_models.append(str(r["qualified_name"]))
+
+    compact = (
+        (models + semantic_views) < 15
+        and total_loc < 1500
+        and not large_models
+        and semantic_views == 0
+    )
+    return {
+        "mode": "map_then_read" if compact else "slice_first",
+        "bypass_slicer": compact,
+        "files_indexed": files_indexed,
+        "total_loc": total_loc,
+        "models": models,
+        "semantic_views": semantic_views,
+        "measures": measures,
+        "unmasked_pii_count": unmasked_pii,
+        "large_models": large_models[:10],
+    }
 
 
 def build_data_map(
@@ -871,6 +988,7 @@ def build_data_map(
     max_tokens: int = 2000,
     fmt: str = "markdown",
     check_freshness: bool = False,
+    recommend_workflow: bool = False,
 ) -> dict[str, Any]:
     """Compute layer-prior PageRank centrality across semantic views, models, and measures."""
     with store.read_snapshot(check_freshness=check_freshness):
@@ -931,7 +1049,13 @@ def build_data_map(
                     "score": round(scores[nid], 4),
                 }
             )
-        return {"tokens": tokens_for_length(len(json.dumps(items))), "items": items}
+        payload: dict[str, Any] = {
+            "tokens": tokens_for_length(len(json.dumps(items))),
+            "items": items,
+        }
+        if recommend_workflow:
+            payload["workflow_recommendation"] = _compute_scale_recommendation(store)
+        return payload
 
 
 def route_data_prompt(
@@ -971,8 +1095,11 @@ def route_data_prompt(
 
         scored: list[tuple[float, DataNode]] = []
         for m in candidates:
+            m_low = m.name.lower()
+            if m.kind == "column" and len(m_low) < 2 and m_low not in expanded_words:
+                continue
             score = 0.0
-            if m.name.lower() in expanded_words or m.name.lower() in low_prompt:
+            if m_low in expanded_words or (len(m_low) >= 4 and m_low in low_prompt):
                 score += 12.0 if m.kind != "column" else 9.0
             m_tokens = [tok for tok in m.name.lower().split("_") if len(tok) > 2]
             matched_toks = 0
@@ -1011,9 +1138,10 @@ def route_data_prompt(
                 scored.append((score, m))
         kind_rank = {"measure": 0, "model": 1, "semantic_view": 2, "column": 3}
         scored.sort(key=lambda pair: (-pair[0], kind_rank.get(pair[1].kind, 9), pair[1].name))
-        top_anchors = [pair[1].node_id for pair in scored[:8]]
+        confident = bool(scored) and scored[0][0] >= 4.0
+        top_anchors = [pair[1].node_id for pair in scored[:8]] if confident else []
         # Select high-confidence models (grouping tables sharing the top model's prefix family)
-        model_pairs = [(sc, nd) for sc, nd in scored if nd.kind == "model"]
+        model_pairs = [(sc, nd) for sc, nd in scored if nd.kind == "model"] if confident else []
         if model_pairs:
             lead_toks = [t for t in model_pairs[0][1].name.lower().split("_") if len(t) > 2]
             if len(lead_toks) >= 2:
@@ -1046,13 +1174,13 @@ def route_data_prompt(
         )
 
         mode = "view_fallback"
-        if is_reconcile and len(scored) >= 2:
+        if confident and is_reconcile and len(scored) >= 2:
             mode = "reconcile_flow"
             rec_cmd = f"datagraph-slicer flow --metric {scored[0][1].name} --from {scored[0][1].name} --to {scored[1][1].name}"
-        elif is_impact and scored:
+        elif confident and is_impact and scored:
             mode = "impact_query"
             rec_cmd = f"datagraph-slicer impact --table {scored[0][1].name}"
-        elif scored:
+        elif confident and scored:
             mode = "metric_slice"
             rec_cmd = f"datagraph-slicer slice --metric {scored[0][1].name} --format xml --max-tokens 800"
         else:

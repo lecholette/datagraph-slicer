@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 from dataclasses import dataclass, field, replace
 import hashlib
 import io
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any
@@ -20,6 +22,9 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 import yaml
+
+from .dialects import detect_sql_dialect
+from .dialects.mysql import MysqlTableState, apply_mysql_ddl_to_tables, find_unindexed_foreign_keys
 
 
 class DataGraphError(Exception):
@@ -33,10 +38,21 @@ class DataGraphParseError(DataGraphError):
 class AnchorNotFoundError(DataGraphError):
     """Raised when a requested metric, table, view, or column anchor does not exist."""
 
-    def __init__(self, anchor: str, hints: list[str] | None = None):
+    def __init__(
+        self,
+        anchor: str,
+        hints: list[str] | None = None,
+        *,
+        exact_leaf_match: str = "",
+        snapshot_revision: str = "",
+    ):
         self.anchor = anchor
         self.hints = hints or []
+        self.exact_leaf_match = exact_leaf_match
+        self.snapshot_revision = snapshot_revision
         msg = f"anchor not found: {anchor}"
+        if self.exact_leaf_match:
+            msg += f"\nhint: did you mean: {self.exact_leaf_match}"
         if self.hints:
             msg += f"\nhint: nearest anchors: {', '.join(self.hints[:6])}"
         super().__init__(msg)
@@ -494,6 +510,7 @@ def parse_sql_model_ast(
     edges: list[DataEdge] = []
     diagnostics: list[Diagnostic] = []
     all_filters: list[str] = []
+    scoped_filters: list[str] = []
     all_joins: list[str] = []
     cte_columns_map: dict[str, list[tuple[str, str, list[str], bool]]] = {}
 
@@ -547,6 +564,9 @@ def parse_sql_model_ast(
             for wf in w_filters:
                 if wf not in all_filters:
                     all_filters.append(wf)
+                scoped_wf = f"[{cte_name}] {wf}"
+                if scoped_wf not in scoped_filters:
+                    scoped_filters.append(scoped_wf)
             join_strs = [f"{jk} {jt} ON {jc}".strip() for jk, jt, jc in j_list]
             for js in join_strs:
                 if js not in all_joins:
@@ -605,6 +625,8 @@ def parse_sql_model_ast(
             for wf in w_filters:
                 if wf not in all_filters:
                     all_filters.append(wf)
+                if wf not in scoped_filters:
+                    scoped_filters.append(wf)
             for jk, jt, jc in j_list:
                 js = f"{jk} {jt} ON {jc}".strip()
                 if js not in all_joins:
@@ -738,6 +760,8 @@ def parse_sql_model_ast(
     meta_out["grain_source"] = grain_source
     meta_out["fp_rows"] = model_fp_rows
     meta_out["norm_filters"] = norm_all_preds
+    if scoped_filters:
+        meta_out["scoped_filters"] = scoped_filters
     if limit_invariants:
         meta_out["has_limit_clause"] = True
         existing_invs = list(meta_out.get("derived_invariants") or [])
@@ -1783,11 +1807,185 @@ def _attach_cross_table_schema_invariants(nodes: dict[str, DataNode], root: Path
                             nodes[pid].metadata["derived_invariants"] = p_invs
 
 
+class _SqlglotWarningCapture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.count = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.count += 1
+
+
+@contextlib.contextmanager
+def _capture_sqlglot_warnings():
+    logger = logging.getLogger("sqlglot")
+    prev_level = logger.level
+    prev_propagate = logger.propagate
+    handler = _SqlglotWarningCapture()
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    logger.propagate = False
+    try:
+        yield handler
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(prev_level)
+        logger.propagate = prev_propagate
+
+
+def _serialize_model_parse_entry(
+    m_node: DataNode,
+    sub_nodes: list[DataNode],
+    m_edges: list[DataEdge],
+    refs: list[str],
+    sources: list[tuple[str, str]],
+    diags: list[Diagnostic],
+) -> dict[str, Any]:
+    def _node_dict(n: DataNode) -> dict[str, Any]:
+        return {
+            "node_id": n.node_id,
+            "kind": n.kind,
+            "name": n.name,
+            "qualified_name": n.qualified_name,
+            "domain": n.domain,
+            "layer": n.layer,
+            "file_path": n.file_path,
+            "grain": n.grain,
+            "primary_key": n.primary_key,
+            "formula": n.formula,
+            "critical_invariant": n.critical_invariant,
+            "data_type": n.data_type,
+            "pii_tag": n.pii_tag,
+            "unmasked_pii": n.unmasked_pii,
+            "sql_text": n.sql_text,
+            "filters": list(n.filters),
+            "joins": list(n.joins),
+            "metadata": n.metadata,
+        }
+
+    return {
+        "m_node": _node_dict(m_node),
+        "sub_nodes": [_node_dict(n) for n in sub_nodes],
+        "m_edges": [
+            {
+                "source_id": e.source_id,
+                "target_id": e.target_id,
+                "kind": e.kind,
+                "expression": e.expression,
+                "join_type": e.join_type,
+                "join_condition": e.join_condition,
+                "predicate": e.predicate,
+                "line": e.line,
+            }
+            for e in m_edges
+        ],
+        "refs": list(refs),
+        "sources": [list(s) for s in sources],
+        "diags": [
+            {
+                "code": d.code,
+                "file_path": d.file_path,
+                "node_id": d.node_id,
+                "message": d.message,
+                "line": d.line,
+            }
+            for d in diags
+        ],
+    }
+
+
+def _deserialize_model_parse_entry(
+    payload: dict[str, Any],
+) -> tuple[DataNode, list[DataNode], list[DataEdge], list[str], list[tuple[str, str]], list[Diagnostic]]:
+    def _to_node(d: dict[str, Any]) -> DataNode:
+        return DataNode(
+            node_id=str(d["node_id"]),
+            kind=str(d["kind"]),
+            name=str(d["name"]),
+            qualified_name=str(d["qualified_name"]),
+            domain=str(d.get("domain", "")),
+            layer=str(d.get("layer", "")),
+            file_path=str(d.get("file_path", "")),
+            grain=str(d.get("grain", "")),
+            primary_key=str(d.get("primary_key", "")),
+            formula=str(d.get("formula", "")),
+            critical_invariant=str(d.get("critical_invariant", "")),
+            data_type=str(d.get("data_type", "")),
+            pii_tag=str(d.get("pii_tag", "")),
+            unmasked_pii=bool(d.get("unmasked_pii", False)),
+            sql_text=str(d.get("sql_text", "")),
+            filters=tuple(d.get("filters", ())),
+            joins=tuple(d.get("joins", ())),
+            metadata=dict(d.get("metadata", {})),
+        )
+
+    m_node = _to_node(payload["m_node"])
+    sub_nodes = [_to_node(x) for x in payload.get("sub_nodes", [])]
+    m_edges = [
+        DataEdge(
+            source_id=str(e["source_id"]),
+            target_id=str(e["target_id"]),
+            kind=str(e["kind"]),
+            expression=str(e.get("expression", "")),
+            join_type=str(e.get("join_type", "")),
+            join_condition=str(e.get("join_condition", "")),
+            predicate=str(e.get("predicate", "")),
+            line=int(e.get("line", 1)),
+        )
+        for e in payload.get("m_edges", [])
+    ]
+    refs = [str(r) for r in payload.get("refs", [])]
+    sources = [(str(s[0]), str(s[1])) for s in payload.get("sources", [])]
+    diags = [
+        Diagnostic(
+            code=str(d["code"]),
+            file_path=str(d["file_path"]),
+            node_id=str(d["node_id"]),
+            message=str(d["message"]),
+            line=int(d.get("line", 1)),
+        )
+        for d in payload.get("diags", [])
+    ]
+    return m_node, sub_nodes, m_edges, refs, sources, diags
+
+
 def extract_workspace(
     root: Path,
     file_blobs: dict[str, bytes] | None = None,
+    *,
+    dialect: str = "auto",
+    file_cache: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    updated_cache_out: dict[str, tuple[str, dict[str, Any]]] | None = None,
 ) -> WorkspaceExtraction:
     """Extract and globally bind the full DataGraph from a workspace directory or git revision blob map."""
+    with _capture_sqlglot_warnings() as sqlglot_warns:
+        res = _extract_workspace_impl(
+            root,
+            file_blobs=file_blobs,
+            dialect=dialect,
+            file_cache=file_cache,
+            updated_cache_out=updated_cache_out,
+        )
+    if sqlglot_warns.count > 0:
+        res.diagnostics.append(
+            Diagnostic(
+                code="SQLGLOT_FALLBACK_SYNTAX",
+                file_path="",
+                node_id="",
+                message=f"{sqlglot_warns.count} SQL statement(s) fell back to sqlglot Command parsing.",
+            )
+        )
+    return res
+
+
+def _extract_workspace_impl(
+    root: Path,
+    file_blobs: dict[str, bytes] | None = None,
+    *,
+    dialect: str = "auto",
+    file_cache: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    updated_cache_out: dict[str, tuple[str, dict[str, Any]]] | None = None,
+) -> WorkspaceExtraction:
     if file_blobs is None:
         file_blobs = {}
         for p in sorted(root.rglob("*")):
@@ -1817,6 +2015,7 @@ def extract_workspace(
                 ddl_csv_sql_map[rel] = decoded_sql
 
     project_name = "dbt_warehouse"
+    dbt_proj_files = [rel for rel in sorted(file_blobs) if Path(rel).name == "dbt_project.yml"]
     if "dbt_project.yml" in file_blobs:
         try:
             proj_cfg = yaml.safe_load(file_blobs["dbt_project.yml"].decode("utf-8")) or {}
@@ -1824,6 +2023,15 @@ def extract_workspace(
                 project_name = str(proj_cfg["name"])
         except (yaml.YAMLError, UnicodeDecodeError, ValueError):
             pass
+    elif len(dbt_proj_files) == 1:
+        try:
+            proj_cfg = yaml.safe_load(file_blobs[dbt_proj_files[0]].decode("utf-8")) or {}
+            if isinstance(proj_cfg, dict) and proj_cfg.get("name"):
+                project_name = str(proj_cfg["name"])
+        except (yaml.YAMLError, UnicodeDecodeError, ValueError):
+            pass
+    elif len(dbt_proj_files) > 1:
+        project_name = root.name or "dbt_monorepo"
 
     nodes: dict[str, DataNode] = {}
     edges: list[DataEdge] = []
@@ -1833,7 +2041,7 @@ def extract_workspace(
 
     # 1. Parse YAML files (schema.yml, exposures.yml, Cortex Analyst semantic YAML)
     for rel, raw_bytes in sorted(file_blobs.items()):
-        if not rel.endswith((".yml", ".yaml")) or rel == "dbt_project.yml":
+        if not rel.endswith((".yml", ".yaml")) or Path(rel).name == "dbt_project.yml":
             continue
         try:
             doc = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
@@ -1977,12 +2185,122 @@ def extract_workspace(
                     )
                     edges.append(DataEdge(source_id=src_id, target_id=exp_id, kind="EXPOSES"))
 
-    # 3. Parse SQL & DDL files (Semantic Views + Snowflake CREATE TABLE DDLs + dbt SQL models)
+    # 3. Parse SQL & DDL files (MySQL OLTP DDL/migrations OR Semantic Views + Snowflake CREATE TABLE DDLs + dbt SQL models)
     name_lookup: dict[str, str] = {}
+    mysql_handled_files: set[str] = set()
+    use_mysql_adapter = dialect == "mysql" or (
+        dialect == "auto"
+        and not dbt_proj_files
+        and any(
+            rel.endswith((".sql", ".ddl")) and detect_sql_dialect(raw_bytes.decode("utf-8", errors="replace")) == "mysql"
+            for rel, raw_bytes in file_blobs.items()
+        )
+    )
+    if use_mysql_adapter:
+        mysql_tables: dict[str, MysqlTableState] = {}
+        for rel, raw_bytes in sorted(file_blobs.items()):
+            if not rel.endswith((".sql", ".ddl")):
+                continue
+            raw_sql = raw_bytes.decode("utf-8", errors="replace")
+            if re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?SEMANTIC\s+VIEW\b", _sql_code_mask(raw_sql), re.IGNORECASE):
+                continue
+            if re.search(r"\b(?:CREATE\s+(?:TEMPORARY\s+)?TABLE|ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX)\b", raw_sql, re.IGNORECASE):
+                apply_mysql_ddl_to_tables(rel, raw_sql, mysql_tables, default_schema=project_name)
+                mysql_handled_files.add(rel)
+
+        for _, tbl in sorted(mysql_tables.items()):
+            model_id = f"model:{tbl.name}"
+            pk_str = ", ".join(tbl.primary_key)
+            fk_dicts = [
+                {
+                    "fk_columns": fk.fk_columns,
+                    "parent_table": fk.parent_table,
+                    "parent_qualified": fk.parent_table,
+                    "pk_columns": fk.pk_columns,
+                    "on_delete": fk.on_delete,
+                    "on_update": fk.on_update,
+                    "is_self_reference": fk.is_self_reference,
+                }
+                for fk in tbl.foreign_keys
+            ]
+            idx_dicts = [
+                {"name": ix.name, "columns": ix.columns, "unique": ix.unique}
+                for ix in tbl.indexes
+            ]
+            unindexed = find_unindexed_foreign_keys(tbl)
+            unindexed_strs = [f"({', '.join(fk.fk_columns)}) -> {fk.parent_table}" for fk in unindexed]
+            for fk in unindexed:
+                diagnostics.append(
+                    Diagnostic(
+                        code="MYSQL_UNINDEXED_FK",
+                        file_path=tbl.file_path,
+                        node_id=model_id,
+                        message=f"Foreign key ({', '.join(fk.fk_columns)}) -> {fk.parent_table} on {tbl.name} has no supporting PK/INDEX prefix.",
+                    )
+                )
+            nodes[model_id] = DataNode(
+                node_id=model_id,
+                kind="model",
+                name=tbl.name,
+                qualified_name=tbl.qualified_name,
+                domain="mysql",
+                layer="oltp",
+                file_path=tbl.file_path,
+                grain=pk_str,
+                primary_key=pk_str,
+                sql_text=tbl.sql_text,
+                metadata={
+                    "ddl_table": True,
+                    "dialect": "mysql",
+                    "primary_key_columns": list(tbl.primary_key),
+                    "foreign_keys": fk_dicts,
+                    "indexes": idx_dicts,
+                    "unindexed_foreign_keys": unindexed_strs,
+                    "schema_complete": True,
+                },
+            )
+            name_lookup[tbl.name.lower()] = model_id
+            name_lookup[tbl.qualified_name.lower()] = model_id
+            for col in tbl.columns.values():
+                cid = f"col:{tbl.name}.{col.name}"
+                pii_tag = "pii_col" if is_pii_column_name(col.name) else ""
+                nodes[cid] = DataNode(
+                    node_id=cid,
+                    kind="column",
+                    name=col.name,
+                    qualified_name=f"{tbl.name}.{col.name}",
+                    domain="mysql",
+                    layer="oltp",
+                    file_path=tbl.file_path,
+                    data_type=col.data_type,
+                    pii_tag=pii_tag,
+                    unmasked_pii=bool(pii_tag),
+                    metadata={
+                        "parent_model": model_id,
+                        "nullable": col.nullable,
+                        "is_mysql_tinyint_bool": col.is_tinyint_bool,
+                    },
+                )
+                edges.append(DataEdge(source_id=model_id, target_id=cid, kind="HAS_COLUMN"))
+            for fk in tbl.foreign_keys:
+                if not fk.is_self_reference:
+                    edges.append(
+                        DataEdge(
+                            source_id=f"model:{fk.parent_table}",
+                            target_id=model_id,
+                            kind="DEPENDS_ON",
+                            join_condition=", ".join(
+                                f"{a} = {b}" for a, b in zip(fk.fk_columns, fk.pk_columns)
+                            ),
+                        )
+                    )
+
     global_ddl_leaf_counts: dict[str, int] = {}
     helper_leaf_counts: dict[str, int] = {}
     ordinary_model_stems: set[str] = set()
     for rel, raw_bytes in sorted(file_blobs.items()):
+        if rel in mysql_handled_files:
+            continue
         is_ddl_csv = rel in ddl_csv_sql_map
         if not (rel.endswith((".sql", ".ddl")) or is_ddl_csv):
             continue
@@ -2004,6 +2322,8 @@ def extract_workspace(
                 global_ddl_leaf_counts[sn] = global_ddl_leaf_counts.get(sn, 0) + 1
 
     for rel, raw_bytes in sorted(file_blobs.items()):
+        if rel in mysql_handled_files:
+            continue
         is_ddl_csv = rel in ddl_csv_sql_map
         if not (rel.endswith((".sql", ".ddl")) or is_ddl_csv):
             continue
@@ -2111,16 +2431,30 @@ def extract_workspace(
                 m_meta["primary_key"] = man_meta.get("primary_key") or man_cfg.get("unique_key") or ""
 
         model_id = f"model:{canonical_name}"
-        m_node, sub_nodes, m_edges, refs, sources, diags = parse_sql_model_ast(
-            model_id=model_id,
-            model_name=canonical_name,
-            rel_path=rel,
-            raw_sql=raw_sql,
-            project_name=project_name,
-            default_grain=str(m_meta.get("grain", "")),
-            default_pk=str(m_meta.get("primary_key", "")),
-            schema_meta=m_meta,
-        )
+        file_sha = files_meta[rel][0]
+        meta_digest = hashlib.sha256(
+            json.dumps({"p": project_name, "c": canonical_name, "m": m_meta}, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        cache_key = f"{file_sha}:{meta_digest}"
+        cached_entry = file_cache.get(rel) if file_cache else None
+        if cached_entry is not None and cached_entry[0] == cache_key:
+            m_node, sub_nodes, m_edges, refs, sources, diags = _deserialize_model_parse_entry(cached_entry[1])
+        else:
+            m_node, sub_nodes, m_edges, refs, sources, diags = parse_sql_model_ast(
+                model_id=model_id,
+                model_name=canonical_name,
+                rel_path=rel,
+                raw_sql=raw_sql,
+                project_name=project_name,
+                default_grain=str(m_meta.get("grain", "")),
+                default_pk=str(m_meta.get("primary_key", "")),
+                schema_meta=m_meta,
+            )
+            if updated_cache_out is not None:
+                updated_cache_out[rel] = (
+                    cache_key,
+                    _serialize_model_parse_entry(m_node, sub_nodes, m_edges, refs, sources, diags),
+                )
         nodes[model_id] = m_node
         name_lookup[canonical_name.lower()] = model_id
         for sn in sub_nodes:
