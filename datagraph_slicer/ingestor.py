@@ -879,6 +879,11 @@ def _sql_code_mask(text: str) -> str:
         ch = text[i]
         pair = text[i:i + 2]
         if state == "code":
+            if pair == "$$":
+                state = "dollar"
+                out[i:i + 2] = "  "
+                i += 2
+                continue
             if pair in ("--", "/*"):
                 state = "line" if pair == "--" else "block"
                 out[i:i + 2] = "  "
@@ -886,6 +891,14 @@ def _sql_code_mask(text: str) -> str:
                 continue
             if ch == "'":
                 state = "string"
+                out[i] = " "
+        elif state == "dollar":
+            if pair == "$$":
+                out[i:i + 2] = "  "
+                state = "code"
+                i += 2
+                continue
+            if ch != "\n":
                 out[i] = " "
         elif state == "line":
             if ch == "\n":
@@ -910,6 +923,51 @@ def _sql_code_mask(text: str) -> str:
                 state = "code"
         i += 1
     return "".join(out)
+
+
+def _native_verified_queries(sql: str) -> tuple[list[tuple[str, str]], int]:
+    """Read native AI_VERIFIED_QUERIES without interpreting SQL inside literals."""
+    mask = _sql_code_mask(sql)
+    match = re.search(r"\bAI_VERIFIED_QUERIES\s*\(", mask, re.IGNORECASE)
+    if not match:
+        return [], 0
+    start = match.end()
+    depth = 1
+    boundaries = [start]
+    end = None
+    for pos in range(start, len(mask)):
+        char = mask[pos]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                end = pos
+                break
+        elif char == "," and depth == 1:
+            boundaries.append(pos + 1)
+    if end is None:
+        return [], 1
+    boundaries.append(end + 1)
+    queries: list[tuple[str, str]] = []
+    incomplete = 0
+    literal = re.compile(r"\s*(?:'((?:[^']|'')*)'|\$\$(.*?)\$\$)", re.DOTALL)
+    for left, right in zip(boundaries, boundaries[1:]):
+        entry = sql[left:right].rstrip(", ")
+        entry_mask = _sql_code_mask(entry)
+        if not entry_mask.strip():
+            continue
+        fields = {}
+        for field in ("QUESTION", "SQL"):
+            field_match = re.search(rf"\b{field}\b", entry_mask, re.IGNORECASE)
+            value = literal.match(entry, field_match.end()) if field_match else None
+            if value:
+                fields[field] = (value.group(1).replace("''", "'") if value.group(1) is not None else value.group(2))
+        if fields.get("QUESTION") and fields.get("SQL"):
+            queries.append((fields["QUESTION"].strip(), fields["SQL"].strip()))
+        else:
+            incomplete += 1
+    return queries, incomplete
 
 
 def semantic_view_statements(raw_sql: str) -> tuple[list[str], str]:
@@ -1233,13 +1291,19 @@ def parse_semantic_view_sql(
 
     vqrs: list[VerifiedQuery] = []
     sql_for_vqrs = original_sql if len(statements) == 1 else raw_sql
-    for idx, v_match in enumerate(_AT_VQR_RE.finditer(sql_for_vqrs)):
+    native_queries, native_incomplete = _native_verified_queries(raw_sql)
+    for question, sql in native_queries:
+        vqrs.append(VerifiedQuery(
+            query_id=f"vqr:{view_name}:{len(vqrs)}", view_id=view_id,
+            metric_name="", question=question, sql_query=sql,
+        ))
+    for v_match in _AT_VQR_RE.finditer(sql_for_vqrs):
         question = v_match.group(1).strip()
         v_metric = (v_match.group(2) or "").strip()
         v_sql = v_match.group(3).strip()
         vqrs.append(
             VerifiedQuery(
-                query_id=f"vqr:{view_name}:{idx}",
+                query_id=f"vqr:{view_name}:{len(vqrs)}",
                 view_id=view_id,
                 metric_name=v_metric,
                 question=question,
@@ -1291,6 +1355,7 @@ def parse_semantic_view_sql(
         grain=grain,
         sql_text=raw_sql,
         metadata={
+            "native_verified_queries_incomplete": native_incomplete,
             "upstream_tables": [{"table": t, "key": k} for t, k in upstream_tables],
             "table_aliases": table_aliases,
             "relationships": relationships,
@@ -2470,6 +2535,12 @@ def _extract_workspace_impl(
             for statement in statements:
                 v_node, child_nodes, v_edges, vqrs = parse_semantic_view_sql(rel, raw_sql if len(statements) == 1 else statement)
                 if v_node is not None:
+                    if v_node.metadata.get("native_verified_queries_incomplete"):
+                        diagnostics.append(Diagnostic(
+                            code="SV_VERIFIED_QUERY_PARSE_INCOMPLETE", file_path=rel,
+                            node_id=v_node.node_id,
+                            message="One or more native verified queries could not be extracted.",
+                        ))
                     nodes[v_node.node_id] = v_node
                     name_lookup[v_node.name.lower()] = v_node.node_id
                     for cn in child_nodes:
@@ -2610,6 +2681,10 @@ def _extract_workspace_impl(
 
     # Convert physical_ref:<table_name> edges into model:<id> edges only when the target table exists in name_lookup
     filtered_edges: list[DataEdge] = []
+    node_ids_ci: dict[str, str] = {}
+    for node_id in nodes:
+        node_ids_ci.setdefault(node_id.lower(), node_id)
+
     for e in edges:
         if e.source_id.startswith("physical_ref:"):
             raw_ref = e.source_id.split(":", 1)[1]
@@ -2681,25 +2756,16 @@ def _extract_workspace_impl(
                     if up_mdl.startswith("model:"):
                         up_name = up_mdl.split(":", 1)[1]
                         if up_name.lower() == qual_part.lower() or up_name.split(".")[-1].lower() == qual_part.lower():
-                            for cand in nodes:
-                                if cand.lower() == f"col:{up_name}.{col_leaf}".lower():
-                                    bound_col = cand
-                                    break
+                            bound_col = node_ids_ci.get(f"col:{up_name}.{col_leaf}".lower(), "")
                             if bound_col:
                                 break
                 if not bound_col:
-                    for cand in nodes:
-                        if cand.lower() == f"col:{qual_part}.{col_leaf}".lower():
-                            bound_col = cand
-                            break
+                    bound_col = node_ids_ci.get(f"col:{qual_part}.{col_leaf}".lower(), "")
             else:
                 for up_mdl in model_upstreams.get(parent_owner, []):
                     if up_mdl.startswith("model:"):
                         up_name = up_mdl.split(":", 1)[1]
-                        for cand in nodes:
-                            if cand.lower() == f"col:{up_name}.{col_leaf}".lower():
-                                bound_col = cand
-                                break
+                        bound_col = node_ids_ci.get(f"col:{up_name}.{col_leaf}".lower(), "")
                         if bound_col:
                             break
             src = bound_col or f"col:{col_leaf}"

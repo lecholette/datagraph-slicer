@@ -26,7 +26,7 @@ from .ingestor import (
 )
 
 # Increment whenever extraction semantics change so unchanged source files are reindexed.
-EXTRACTION_VERSION = "5"
+EXTRACTION_VERSION = "6"
 
 
 def _git_env() -> dict[str, str]:
@@ -256,7 +256,7 @@ class DataGraphStore:
             raise DataGraphError(f"workspace directory not found: {root}")
 
         scopes = _normalize_scopes(scope)
-        scope_key = ",".join(scopes)
+        scope_key = json.dumps(scopes)
         file_blobs = (
             _read_git_revision_blobs(root, revision, scope=scopes)
             if revision
@@ -282,6 +282,7 @@ class DataGraphStore:
             and not changed_files
             and old_meta.get("workspace_root") == str(root)
             and old_meta.get("revision") == target_rev
+            and old_meta.get("scope") == scope_key
             and old_meta.get("extraction_version") == EXTRACTION_VERSION
         ):
             elapsed_ms = round((monotonic() - t0) * 1000.0, 2)
@@ -361,6 +362,7 @@ class DataGraphStore:
                     ("workspace_root", str(root)),
                     ("project_name", extraction.project_name),
                     ("revision", target_rev),
+                    ("scope", scope_key),
                     ("extraction_version", EXTRACTION_VERSION),
                 ],
             )
@@ -516,8 +518,8 @@ class DataGraphStore:
             str(row["path"]): str(row["sha256"])
             for row in self.rows("SELECT path, sha256 FROM files")
         }
-        raw_scope = meta_rows.get("scope", "")
-        scopes = tuple(s for s in raw_scope.split(",") if s)
+        raw_scope = meta_rows.get("scope", "[]")
+        scopes = tuple(json.loads(raw_scope))
         current_blobs = _scan_workspace_blobs(root, scope=scopes)
         for rel, sha in indexed_files.items():
             if rel not in current_blobs:

@@ -1,0 +1,3 @@
+# Semantic evidence reliability research
+
+The dbt repository uses native AI_VERIFIED_QUERIES blocks; ingestor.py parses YAML extension forms but misses the native parenthesized clause. store.py computes scoped paths but does not persist scope, while verify_freshness reads it. validator.py flags AVG as ratio by substring, so duration is a false positive. The real scoped graph also reports parser coverage gaps and is used by free-range semantic analysis. GitHub main be0fb5c; Python CLI, pytest suite, no deployment manifest detected. The full three-project sync exceeded nine minutes on v0.4.1; its cause is unconfirmed.

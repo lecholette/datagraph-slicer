@@ -565,8 +565,16 @@ def validate_semantic_view_ddl(
                     f"Metric '{item_name}' expression '{expr_sql}' must use an aggregate function (SUM, COUNT, AVG, MIN, MAX).",
                 )
             for avg_node in ast.find_all(exp.Avg):
-                inner_sql = avg_node.sql(dialect="snowflake").lower()
-                if any(r_tok in inner_sql for r_tok in ("nrr", "grr", "ratio", "rate", "pct", "margin")):
+                operand = avg_node.this
+                ratio_name = any(
+                    re.search(r"(?:^|_)(?:nrr|grr|ratio|rate|pct|margin)(?:_|$)", col.name, re.IGNORECASE)
+                    for col in operand.find_all(exp.Column)
+                )
+                variable_divisor = any(
+                    any(div.expression.find_all(exp.Column))
+                    for div in operand.find_all(exp.Div)
+                )
+                if ratio_name or variable_divisor:
                     _add_diag(
                         "SV_NON_ADDITIVE_RATIO_AVERAGING",
                         "error",

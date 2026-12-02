@@ -14,8 +14,73 @@ import shlex
 from typing import Any
 import xml.sax.saxutils as saxutils
 
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
 from .ingestor import DataNode, InvalidBudgetError
 from .store import DataGraphStore
+
+_EMAIL_LITERAL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SSN_LITERAL_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+
+
+def _redact_verified_query(text: str) -> str:
+    """Redact common PII literals in examples shown in slices."""
+    return _SSN_LITERAL_RE.sub("[REDACTED_PII]", _EMAIL_LITERAL_RE.sub("[REDACTED_PII]", text))
+
+
+def _verified_query_matches_metric(sql: str, measure: DataNode, view: DataNode | None) -> bool:
+    """Conservatively infer relevance from SQL identifiers or the source expression."""
+    try:
+        query = sqlglot.parse_one(sql, read="snowflake")
+    except SqlglotError:
+        return False
+    if query is None:
+        return False
+    name = measure.name.lower()
+    query_tables = list(query.find_all(exp.Table))
+    if view and any(table.name.lower() == view.name.lower() for table in query_tables) and any(col.name.lower() == name for col in query.find_all(exp.Column)):
+        return True
+    if not measure.formula or not view:
+        return False
+    try:
+        formula = sqlglot.parse_one(measure.formula, read="snowflake")
+    except SqlglotError:
+        return False
+    if formula is None:
+        return False
+    aliases = view.metadata.get("table_aliases", {})
+    qualifiers = {col.table.lower() for col in formula.find_all(exp.Column) if col.table}
+    if not qualifiers or any(q not in aliases for q in qualifiers):
+        return False
+    formula_bindings = {alias.lower(): str(item.get("table", "")).lower() for alias, item in aliases.items()}
+    expected = {formula_bindings[q] for q in qualifiers}
+    tables = query_tables
+    actual = {table.name.lower() for table in tables}
+    if not expected.issubset(actual):
+        return False
+    query_bindings = {table.alias_or_name.lower(): table.name.lower() for table in tables}
+    query_bindings.update({table.name.lower(): table.name.lower() for table in tables})
+
+    def canonical(expression: exp.Expression, bindings: dict[str, str], default: str = "") -> str | None:
+        expression = expression.copy()
+        for col in expression.find_all(exp.Column):
+            table = bindings.get(col.table.lower(), "") if col.table else default
+            if not table:
+                return None
+            col.set("table", exp.to_identifier(table))
+        return expression.sql(dialect="snowflake").lower()
+
+    normalized = canonical(formula, formula_bindings)
+    if normalized is None:
+        return False
+    default = next(iter(actual)) if len(actual) == 1 else ""
+    return any(
+        type(node) is type(formula)
+        and canonical(node, query_bindings, default) == normalized
+        for node in query.walk()
+    )
 
 
 @dataclass(frozen=True)
@@ -634,14 +699,16 @@ def _build_measure_slice(
 
     vqr_rows = store.rows(
         """
-        SELECT question, sql_query FROM verified_queries
+        SELECT question, sql_query, metric_name FROM verified_queries
         WHERE view_id = ? AND (LOWER(metric_name) = LOWER(?) OR metric_name = '')
         ORDER BY query_id
         """,
         (view_id, measure.name),
     )
     verified_queries = [
-        {"question": str(r["question"]), "sql": str(r["sql_query"])} for r in vqr_rows
+        {"question": _redact_verified_query(str(r["question"])), "sql": _redact_verified_query(str(r["sql_query"]))}
+        for r in vqr_rows
+        if r["metric_name"] or _verified_query_matches_metric(str(r["sql_query"]), measure, view_node)
     ]
 
     result: dict[str, Any] = {
@@ -660,6 +727,7 @@ def _build_measure_slice(
             "tables": upstream_tables,
         },
         "verified_queries": verified_queries,
+        "verified_queries_not_selected_count": len(vqr_rows) - len(verified_queries),
     }
 
     if include_dimensions and view_node:
@@ -855,6 +923,8 @@ def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens
             lines.append("\n## Verified Queries")
             for q in payload["verified_queries"]:
                 lines.append(f"- **{q['question']}**:\n  ```sql\n  {q['sql']}\n  ```")
+        if payload.get("verified_queries_not_selected_count"):
+            lines.append(f"- {payload['verified_queries_not_selected_count']} view-level examples not selected; metric relevance was not established.")
         return "\n".join(lines)
 
     if "slices" in payload:
@@ -940,6 +1010,8 @@ def render_slice_output(payload: dict[str, Any], *, fmt: str = "xml", max_tokens
                 f'    <query question={_xml_attr(q.get("question", ""))}>{_xml_escape(q.get("sql", ""))}</query>'
             )
         lines.append("  </verified_queries>")
+    if payload.get("verified_queries_not_selected_count"):
+        lines.append(f'  <verified_queries_not_selected count="{int(payload["verified_queries_not_selected_count"])}" reason="metric relevance not established" />')
     lines.append("</semantic_slice>")
     return "\n".join(lines)
 
