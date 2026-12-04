@@ -22,10 +22,10 @@ When answering questions, debugging lineage, authoring SQL/`dbt` models, or migr
 datagraph-slicer sync .
 
 # 2. Route the task prompt to top candidate tables, join bridges, and <semantic_slice>:
-datagraph-slicer route "<task or question>" --project-root .
+datagraph-slicer route --prompt "<task or question>"
 
 # 3. Trace column-level lineage & WHERE filter divergences across CTEs:
-datagraph-slicer flow <model_or_measure> --column <col> --direction backward
+datagraph-slicer flow <model_or_measure>.<col> --direction backward
 
 # 4. Check downstream blast radius before modifying staging/mart columns:
 datagraph-slicer impact <table_or_column>
