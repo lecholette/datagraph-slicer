@@ -9,7 +9,7 @@ When working on SQL, `dbt` projects, warehouse `DDL.csv` schemas, Snowflake `CRE
 datagraph-slicer sync .
 
 # 2. Route a natural-language task or SQL question to candidate tables & XML slice:
-datagraph-slicer route "<task description or SQL question>" --project-root .
+datagraph-slicer route --prompt "<task description or SQL question>"
 
 # 3. Or slice specific tables/views/measures directly:
 datagraph-slicer slice <anchor1> [<anchor2> ...] --format xml --max-tokens 2000
@@ -19,7 +19,7 @@ datagraph-slicer slice <anchor1> [<anchor2> ...] --format xml --max-tokens 2000
 
 ```bash
 # Trace column-level lineage & WHERE filter divergences across CTEs:
-datagraph-slicer flow <model_or_measure> --column <col> --direction backward
+datagraph-slicer flow <model_or_measure>.<col> --direction backward
 datagraph-slicer flow --metric <metric_name> --from <pipeline_a> --to <pipeline_b>
 
 # Inspect downstream blast radius (dbt marts, Semantic Views, Cortex Agents, BI dashboards):

@@ -1,0 +1,11 @@
+name: 'dbt_warehouse'
+version: '1.0.0'
+config-version: 2
+profile: 'snowflake_warehouse'
+
+model-paths: ["models"]
+analysis-paths: ["semantic_views"]
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"

@@ -1,0 +1,310 @@
+{
+  "fixture": "examples/acme_app",
+  "grep_miss": {
+    "dynamic_site": "app/repositories/rollup_repo.py:fetch_rollup builds f'{schema}.{table}' with table = f'fact_{kind}_ledger_revenue' in revenue_service.close_rollup; the literal 'fact_subscription_ledger_revenue' never appears, so grep -w on the table name cannot find it; no arm runs substring greps, so only arms that read whole files (a2) see that chain.",
+    "literal_hits": 3
+  },
+  "ground_truth": {
+    "answer_facts": 8,
+    "app_functions": 13,
+    "warehouse_objects": 20
+  },
+  "task_a": {
+    "a2_grep_read_iterative": {
+      "code_found": 13,
+      "code_missed": [],
+      "code_recall": "13/13",
+      "dynamic_site_found": true,
+      "files_read": [
+        "app/api/handlers.py",
+        "app/repositories/fulfillment_repo.py",
+        "app/repositories/ledger_repo.py",
+        "app/services/revenue_service.py",
+        "models/exposures.yml",
+        "models/marts/fact_erp_revenue_reconciliation.sql",
+        "models/marts/fact_order_fulfillment_revenue.sql",
+        "models/schema.yml",
+        "semantic_views/sv_erp_gl.sql",
+        "semantic_views/sv_ledger_revenue.sql",
+        "semantic_views/sv_order_revenue.sql"
+      ],
+      "grep_terms": [
+        "booking_revenue_trend",
+        "customer_statement",
+        "fact_erp_revenue_reconciliation",
+        "fact_order_fulfillment_revenue",
+        "fact_subscription_ledger_revenue",
+        "fetch_customer_entries",
+        "fetch_fulfillment_by_month",
+        "fetch_revenue_by_stream",
+        "get_booking_trend",
+        "get_customer_statement",
+        "get_executive_dashboard",
+        "get_stream_revenue",
+        "stream_revenue_report",
+        "sv_erp_gl",
+        "sv_ledger_revenue",
+        "sv_order_revenue"
+      ],
+      "tokens": 5190,
+      "unaffected_code_named": [
+        "nrr_summary",
+        "get_nrr",
+        "get_health",
+        "require_user",
+        "format_usd",
+        "can_view_customer",
+        "run_query"
+      ],
+      "unaffected_warehouse_named": [
+        "SV_FINANCE_IR",
+        "base_nrr_cohorts",
+        "stg_fx_rates",
+        "stg_erp_gl_entries"
+      ],
+      "warehouse_found": 20,
+      "warehouse_missed": [],
+      "warehouse_recall": "20/20"
+    },
+    "a_grep_read_single_hop": {
+      "code_found": 2,
+      "code_missed": [
+        "fetch_fulfillment_by_month",
+        "fetch_rollup",
+        "stream_revenue_report",
+        "customer_statement",
+        "booking_revenue_trend",
+        "close_rollup",
+        "get_stream_revenue",
+        "get_customer_statement",
+        "get_booking_trend",
+        "get_executive_dashboard",
+        "get_close_rollup"
+      ],
+      "code_recall": "2/13",
+      "dynamic_site_found": false,
+      "files_read": [
+        "app/repositories/ledger_repo.py",
+        "models/exposures.yml",
+        "models/marts/fact_erp_revenue_reconciliation.sql",
+        "models/marts/fact_order_fulfillment_revenue.sql",
+        "models/schema.yml",
+        "semantic_views/sv_ledger_revenue.sql",
+        "semantic_views/sv_order_revenue.sql"
+      ],
+      "tokens": 3546,
+      "unaffected_code_named": [
+        "run_query"
+      ],
+      "unaffected_warehouse_named": [
+        "SV_FINANCE_IR",
+        "base_nrr_cohorts",
+        "stg_fx_rates",
+        "stg_erp_gl_entries"
+      ],
+      "warehouse_found": 19,
+      "warehouse_missed": [
+        "SV_ERP_GL"
+      ],
+      "warehouse_recall": "19/20"
+    },
+    "b_datagraph_only": {
+      "code_found": 0,
+      "code_missed": [
+        "fetch_revenue_by_stream",
+        "fetch_customer_entries",
+        "fetch_fulfillment_by_month",
+        "fetch_rollup",
+        "stream_revenue_report",
+        "customer_statement",
+        "booking_revenue_trend",
+        "close_rollup",
+        "get_stream_revenue",
+        "get_customer_statement",
+        "get_booking_trend",
+        "get_executive_dashboard",
+        "get_close_rollup"
+      ],
+      "code_recall": "0/13",
+      "dynamic_site_found": false,
+      "tokens": 259,
+      "unaffected_code_named": [],
+      "unaffected_warehouse_named": [
+        "stg_stripe_charges",
+        "stg_usage_settlements",
+        "stg_fx_rates"
+      ],
+      "warehouse_found": 20,
+      "warehouse_missed": [],
+      "warehouse_recall": "20/20"
+    },
+    "c_grep_plus_codegraph": {
+      "anchors": [
+        "app/repositories/ledger_repo.py:fetch_customer_entries",
+        "app/repositories/ledger_repo.py:fetch_revenue_by_stream"
+      ],
+      "code_found": 7,
+      "code_missed": [
+        "fetch_fulfillment_by_month",
+        "fetch_rollup",
+        "booking_revenue_trend",
+        "close_rollup",
+        "get_booking_trend",
+        "get_close_rollup"
+      ],
+      "code_recall": "7/13",
+      "dynamic_site_found": false,
+      "grep_hits": 2,
+      "tokens": 918,
+      "unaffected_code_named": [
+        "run_query"
+      ],
+      "unaffected_warehouse_named": [],
+      "warehouse_found": 0,
+      "warehouse_missed": [
+        "fact_order_fulfillment_revenue",
+        "fact_erp_revenue_reconciliation",
+        "SV_ORDER_REVENUE",
+        "SV_LEDGER_REVENUE",
+        "SV_ERP_GL",
+        "FINANCE_ANALYST_AGENT",
+        "ts_exec_revenue_liveboard",
+        "ts_booking_margin_liveboard",
+        "ts_commerce_ledger_audit",
+        "ts_card_interchange_yield",
+        "ts_regional_booking_pacing",
+        "ts_enterprise_cohort_revenue",
+        "ts_fx_exposure_attribution",
+        "ts_void_cancellation_leakage",
+        "ts_supplier_commission_take_rate",
+        "ts_monthly_close_flash",
+        "st_cfo_daily_pulse",
+        "st_revops_booking_inspector",
+        "st_treasury_fx_reconciler",
+        "st_fpna_arr_vs_usage_bridge"
+      ],
+      "warehouse_recall": "0/20"
+    },
+    "d_paired": {
+      "anchors": [
+        "app/repositories/fulfillment_repo.py:fetch_fulfillment_by_month",
+        "app/repositories/ledger_repo.py:fetch_customer_entries",
+        "app/repositories/ledger_repo.py:fetch_revenue_by_stream"
+      ],
+      "code_found": 6,
+      "code_missed": [
+        "fetch_rollup",
+        "close_rollup",
+        "get_stream_revenue",
+        "get_customer_statement",
+        "get_booking_trend",
+        "get_executive_dashboard",
+        "get_close_rollup"
+      ],
+      "code_recall": "6/13",
+      "dynamic_site_found": false,
+      "grep_hits": 3,
+      "grep_terms": [
+        "fact_subscription_ledger_revenue",
+        "fact_erp_revenue_reconciliation",
+        "fact_order_fulfillment_revenue"
+      ],
+      "tokens": 791,
+      "unaffected_code_named": [
+        "run_query"
+      ],
+      "unaffected_warehouse_named": [
+        "stg_stripe_charges",
+        "stg_usage_settlements",
+        "stg_fx_rates"
+      ],
+      "warehouse_found": 20,
+      "warehouse_missed": [],
+      "warehouse_recall": "20/20"
+    },
+    "e_paired_plus_impact": {
+      "anchors": [
+        "app/repositories/fulfillment_repo.py:fetch_fulfillment_by_month",
+        "app/repositories/ledger_repo.py:fetch_customer_entries",
+        "app/repositories/ledger_repo.py:fetch_revenue_by_stream"
+      ],
+      "code_found": 10,
+      "code_missed": [
+        "fetch_rollup",
+        "close_rollup",
+        "get_close_rollup"
+      ],
+      "code_recall": "10/13",
+      "dynamic_site_found": false,
+      "tokens": 1608,
+      "unaffected_code_named": [
+        "run_query"
+      ],
+      "unaffected_warehouse_named": [
+        "stg_stripe_charges",
+        "stg_usage_settlements",
+        "stg_fx_rates"
+      ],
+      "warehouse_found": 20,
+      "warehouse_missed": [],
+      "warehouse_recall": "20/20"
+    }
+  },
+  "task_b": {
+    "a_read_files": {
+      "facts": "8/8",
+      "facts_found": 8,
+      "facts_missing": [],
+      "files_read": [
+        "app/api/handlers.py",
+        "app/services/revenue_service.py",
+        "app/repositories/fulfillment_repo.py",
+        "models/marts/fact_order_fulfillment_revenue.sql",
+        "models/marts/fact_subscription_ledger_revenue.sql",
+        "models/staging/stg_stripe_charges.sql",
+        "models/staging/stg_usage_settlements.sql",
+        "models/staging/stg_fx_rates.sql",
+        "models/schema.yml"
+      ],
+      "tokens": 2604
+    },
+    "b_paired_chain": {
+      "anchors": [
+        "app/api/handlers.py:get_booking_trend",
+        "app/services/revenue_service.py:booking_revenue_trend",
+        "app/repositories/fulfillment_repo.py:fetch_fulfillment_by_month"
+      ],
+      "derived_column": "revenue_usd",
+      "derived_table": "fact_order_fulfillment_revenue",
+      "facts": "8/8",
+      "facts_found": 8,
+      "facts_missing": [],
+      "tokens": 2286
+    },
+    "c_paired_chain_callee_bodies": {
+      "anchors": [
+        "app/api/handlers.py:get_booking_trend",
+        "app/services/revenue_service.py:booking_revenue_trend"
+      ],
+      "derived_column": "revenue_usd",
+      "derived_table": "fact_order_fulfillment_revenue",
+      "facts": "8/8",
+      "facts_found": 8,
+      "facts_missing": [],
+      "tokens": 2022
+    },
+    "x_parts_tokens": {
+      "b_paired_chain": {
+        "codegraph_slices": 1015,
+        "datagraph_flow": 675,
+        "datagraph_slice": 596
+      },
+      "c_paired_chain_callee_bodies": {
+        "codegraph_slices": 751,
+        "datagraph_flow": 675,
+        "datagraph_slice": 596
+      }
+    }
+  },
+  "tokenizer": "tiktoken cl100k_base"
+}

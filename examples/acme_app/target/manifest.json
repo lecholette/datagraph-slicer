@@ -1,0 +1,261 @@
+{
+  "metadata": {
+    "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+    "dbt_version": "1.9.0",
+    "project_name": "dbt_warehouse",
+    "adapter_type": "snowflake"
+  },
+  "nodes": {
+    "model.dbt_warehouse.stg_stripe_charges": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "stg_stripe_charges",
+      "schema": "staging",
+      "original_file_path": "models/staging/stg_stripe_charges.sql",
+      "depends_on": {
+        "nodes": ["source.dbt_warehouse.raw_stripe.charges"]
+      },
+      "config": {"materialized": "view", "grain": "charge_id"},
+      "columns": {
+        "charge_id": {"name": "charge_id", "data_type": "VARCHAR"},
+        "booking_id": {"name": "booking_id", "data_type": "VARCHAR"},
+        "dim_customer_id": {"name": "dim_customer_id", "data_type": "VARCHAR"},
+        "transaction_date": {"name": "transaction_date", "data_type": "DATE"},
+        "recognition_date": {"name": "recognition_date", "data_type": "DATE"},
+        "booking_status": {"name": "booking_status", "data_type": "VARCHAR"},
+        "currency_code": {"name": "currency_code", "data_type": "VARCHAR"},
+        "gross_amount_local": {"name": "gross_amount_local", "data_type": "NUMBER"},
+        "fee_amount_local": {"name": "fee_amount_local", "data_type": "NUMBER"}
+      }
+    },
+    "model.dbt_warehouse.stg_usage_settlements": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "stg_usage_settlements",
+      "schema": "staging",
+      "original_file_path": "models/staging/stg_usage_settlements.sql",
+      "depends_on": {
+        "nodes": ["source.dbt_warehouse.raw_usage.settlements"]
+      },
+      "config": {"materialized": "view", "grain": "settlement_id"},
+      "columns": {
+        "settlement_id": {"name": "settlement_id", "data_type": "VARCHAR"},
+        "booking_id": {"name": "booking_id", "data_type": "VARCHAR"},
+        "dim_customer_id": {"name": "dim_customer_id", "data_type": "VARCHAR"},
+        "transaction_date": {"name": "transaction_date", "data_type": "DATE"},
+        "recognition_date": {"name": "recognition_date", "data_type": "DATE"},
+        "settlement_status": {"name": "settlement_status", "data_type": "VARCHAR"},
+        "currency_code": {"name": "currency_code", "data_type": "VARCHAR"},
+        "interchange_gross_local": {"name": "interchange_gross_local", "data_type": "NUMBER"},
+        "network_fee_local": {"name": "network_fee_local", "data_type": "NUMBER"}
+      }
+    },
+    "model.dbt_warehouse.stg_fx_rates": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "stg_fx_rates",
+      "schema": "staging",
+      "original_file_path": "models/staging/stg_fx_rates.sql",
+      "depends_on": {
+        "nodes": ["source.dbt_warehouse.raw_treasury.daily_fx_rates"]
+      },
+      "config": {"materialized": "table", "grain": "from_currency, rate_date"},
+      "columns": {
+        "from_currency": {"name": "from_currency", "data_type": "VARCHAR"},
+        "rate_date": {"name": "rate_date", "data_type": "DATE"},
+        "fx_rate_to_usd": {"name": "fx_rate_to_usd", "data_type": "NUMBER"}
+      }
+    },
+    "model.dbt_warehouse.stg_erp_gl_entries": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "stg_erp_gl_entries",
+      "schema": "staging",
+      "original_file_path": "models/staging/stg_erp_gl_entries.sql",
+      "depends_on": {
+        "nodes": ["source.dbt_warehouse.raw_erp.gl_journal_lines"]
+      },
+      "config": {"materialized": "view", "grain": "gl_journal_id"},
+      "columns": {
+        "gl_journal_id": {"name": "gl_journal_id", "data_type": "VARCHAR"},
+        "booking_id": {"name": "booking_id", "data_type": "VARCHAR"},
+        "dim_customer_id": {"name": "dim_customer_id", "data_type": "VARCHAR"},
+        "posting_date": {"name": "posting_date", "data_type": "DATE"},
+        "recognition_date": {"name": "recognition_date", "data_type": "DATE"},
+        "booking_status": {"name": "booking_status", "data_type": "VARCHAR"},
+        "gl_account_id": {"name": "gl_account_id", "data_type": "VARCHAR"},
+        "gl_account_type": {"name": "gl_account_type", "data_type": "VARCHAR"},
+        "currency_code": {"name": "currency_code", "data_type": "VARCHAR"},
+        "credit_amount_local": {"name": "credit_amount_local", "data_type": "NUMBER"},
+        "debit_amount_local": {"name": "debit_amount_local", "data_type": "NUMBER"}
+      }
+    },
+    "model.dbt_warehouse.stg_arr_snapshots": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "stg_arr_snapshots",
+      "schema": "staging",
+      "original_file_path": "models/staging/stg_arr_snapshots.sql",
+      "depends_on": {
+        "nodes": ["source.dbt_warehouse.core_warehouse.arr_monthly_snapshots"]
+      },
+      "config": {"materialized": "view", "grain": "dim_customer_id, month_end_date, business_unit_hierarchy"},
+      "columns": {
+        "dim_customer_id": {"name": "dim_customer_id", "data_type": "VARCHAR"},
+        "month_end_date": {"name": "month_end_date", "data_type": "DATE"},
+        "business_unit_hierarchy": {"name": "business_unit_hierarchy", "data_type": "VARCHAR"},
+        "prior_year_arr_usd": {"name": "prior_year_arr_usd", "data_type": "NUMBER"},
+        "current_period_arr_usd": {"name": "current_period_arr_usd", "data_type": "NUMBER"}
+      }
+    },
+    "model.dbt_warehouse.BASE_NRR_COHORTS": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "BASE_NRR_COHORTS",
+      "schema": "marts",
+      "original_file_path": "models/marts/base_nrr_cohorts.sql",
+      "depends_on": {
+        "nodes": [
+          "model.dbt_warehouse.stg_arr_snapshots",
+          "source.dbt_warehouse.core_warehouse.dim_customer"
+        ]
+      },
+      "config": {"materialized": "table", "grain": "dim_customer_id, month_end_date"},
+      "meta": {"primary_key": "dim_customer_id", "grain": "dim_customer_id, month_end_date"},
+      "columns": {
+        "dim_customer_id": {"name": "dim_customer_id", "data_type": "VARCHAR"},
+        "month_end_date": {"name": "month_end_date", "data_type": "DATE"},
+        "hierarchy": {"name": "hierarchy", "data_type": "VARCHAR"},
+        "p1_arr_usd": {"name": "p1_arr_usd", "data_type": "NUMBER"},
+        "p2_arr_usd": {"name": "p2_arr_usd", "data_type": "NUMBER"}
+      }
+    },
+    "model.dbt_warehouse.fact_subscription_ledger_revenue": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "fact_subscription_ledger_revenue",
+      "schema": "marts",
+      "original_file_path": "models/marts/fact_subscription_ledger_revenue.sql",
+      "depends_on": {
+        "nodes": [
+          "model.dbt_warehouse.stg_stripe_charges",
+          "model.dbt_warehouse.stg_usage_settlements",
+          "model.dbt_warehouse.stg_fx_rates"
+        ]
+      },
+      "config": {"materialized": "incremental", "unique_key": "ledger_entry_id", "grain": "ledger_entry_id"},
+      "meta": {"primary_key": "ledger_entry_id", "grain": "ledger_entry_id"},
+      "columns": {
+        "ledger_entry_id": {"name": "ledger_entry_id", "data_type": "VARCHAR"},
+        "booking_id": {"name": "booking_id", "data_type": "VARCHAR"},
+        "dim_customer_id": {"name": "dim_customer_id", "data_type": "VARCHAR"},
+        "transaction_date": {"name": "transaction_date", "data_type": "DATE"},
+        "recognition_date": {"name": "recognition_date", "data_type": "DATE"},
+        "booking_status": {"name": "booking_status", "data_type": "VARCHAR"},
+        "gross_revenue_usd": {"name": "gross_revenue_usd", "data_type": "NUMBER"},
+        "revenue_usd": {"name": "revenue_usd", "data_type": "NUMBER"}
+      }
+    },
+    "model.dbt_warehouse.fact_order_fulfillment_revenue": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "fact_order_fulfillment_revenue",
+      "schema": "marts",
+      "original_file_path": "models/marts/fact_order_fulfillment_revenue.sql",
+      "depends_on": {
+        "nodes": [
+          "model.dbt_warehouse.fact_subscription_ledger_revenue",
+          "source.dbt_warehouse.core_warehouse.dim_customer"
+        ]
+      },
+      "config": {"materialized": "table", "unique_key": "booking_id", "grain": "booking_id, recognition_month"},
+      "meta": {
+        "primary_key": "booking_id",
+        "grain": "booking_id, recognition_month",
+        "required_filters": ["booking_status != 'VOIDED'", "recognition_date IS NOT NULL"]
+      },
+      "columns": {
+        "booking_id": {"name": "booking_id", "data_type": "VARCHAR"},
+        "recognition_month": {"name": "recognition_month", "data_type": "DATE"},
+        "gross_booking_revenue_usd": {"name": "gross_booking_revenue_usd", "data_type": "NUMBER"},
+        "revenue_usd": {"name": "revenue_usd", "data_type": "NUMBER"}
+      }
+    },
+    "model.dbt_warehouse.fact_erp_revenue_reconciliation": {
+      "resource_type": "model",
+      "package_name": "dbt_warehouse",
+      "name": "fact_erp_revenue_reconciliation",
+      "schema": "marts",
+      "original_file_path": "models/marts/fact_erp_revenue_reconciliation.sql",
+      "depends_on": {
+        "nodes": [
+          "model.dbt_warehouse.stg_erp_gl_entries",
+          "model.dbt_warehouse.stg_fx_rates",
+          "model.dbt_warehouse.fact_subscription_ledger_revenue"
+        ]
+      },
+      "config": {"materialized": "table", "unique_key": "gl_journal_id", "grain": "posting_month, gl_account_id"},
+      "meta": {"primary_key": "gl_journal_id", "grain": "posting_month, gl_account_id"},
+      "columns": {
+        "gl_journal_id": {"name": "gl_journal_id", "data_type": "VARCHAR"},
+        "booking_id": {"name": "booking_id", "data_type": "VARCHAR"},
+        "posting_month": {"name": "posting_month", "data_type": "DATE"},
+        "booking_status": {"name": "booking_status", "data_type": "VARCHAR"},
+        "recognition_date": {"name": "recognition_date", "data_type": "DATE"},
+        "revenue_usd": {"name": "revenue_usd", "data_type": "NUMBER"},
+        "variance_usd": {"name": "variance_usd", "data_type": "NUMBER"}
+      }
+    }
+  },
+  "sources": {
+    "source.dbt_warehouse.core_warehouse.dim_customer": {
+      "resource_type": "source",
+      "source_name": "core_warehouse",
+      "name": "dim_customer",
+      "schema": "core"
+    },
+    "source.dbt_warehouse.core_warehouse.arr_monthly_snapshots": {
+      "resource_type": "source",
+      "source_name": "core_warehouse",
+      "name": "arr_monthly_snapshots",
+      "schema": "core"
+    },
+    "source.dbt_warehouse.raw_stripe.charges": {
+      "resource_type": "source",
+      "source_name": "raw_stripe",
+      "name": "charges",
+      "schema": "stripe"
+    },
+    "source.dbt_warehouse.raw_usage.settlements": {
+      "resource_type": "source",
+      "source_name": "raw_usage",
+      "name": "settlements",
+      "schema": "card"
+    },
+    "source.dbt_warehouse.raw_treasury.daily_fx_rates": {
+      "resource_type": "source",
+      "source_name": "raw_treasury",
+      "name": "daily_fx_rates",
+      "schema": "treasury"
+    },
+    "source.dbt_warehouse.raw_erp.gl_journal_lines": {
+      "resource_type": "source",
+      "source_name": "raw_erp",
+      "name": "gl_journal_lines",
+      "schema": "netsuite"
+    }
+  },
+  "exposures": {
+    "exposure.dbt_warehouse.FINANCE_ANALYST_AGENT": {
+      "name": "FINANCE_ANALYST_AGENT",
+      "type": "cortex_agent",
+      "depends_on": {
+        "nodes": [
+          "semantic_view.SV_FINANCE_IR",
+          "semantic_view.SV_ORDER_REVENUE",
+          "semantic_view.SV_LEDGER_REVENUE"
+        ]
+      }
+    }
+  }
+}

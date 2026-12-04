@@ -7,6 +7,7 @@ description: >-
   which tables/views answer a metric query, how a column or WHERE filter flows through CTEs, multi-fact fan-out
   (chasm) risks, non-additive ratio formulas, downstream BI/Agent blast radius, Semantic View / Cortex YAML compiler
   validation, or PR metric-drift and PII checks.
+  Pairs with `codegraph-slicer` to find the application code that queries a table or model (link by table name).
 ---
 
 # datagraph-slicer
@@ -62,7 +63,7 @@ datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_order_fulfillment_re
   ```
 - **Prompt-to-anchor routing + bounded XML slice**:
   ```bash
-  datagraph-slicer route "<question or dbt ticket>" --db "$GRAPH" --project-root /path/to/warehouse
+  datagraph-slicer route --prompt "<question or dbt ticket>" --db "$GRAPH"
   ```
 - **Bounded `<semantic_slice>` for 1 or more anchors**:
   ```bash
@@ -75,7 +76,7 @@ datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_order_fulfillment_re
 - **Column-level CTE lineage & comparative filter RCA (`flow`)**:
   ```bash
   # Trace backward or forward column lineage through CTEs and staging tables:
-  datagraph-slicer flow <model_or_measure_anchor> --column <col_name> --direction backward --db "$GRAPH"
+  datagraph-slicer flow <model_or_measure_anchor>.<col_name> --direction backward --db "$GRAPH"
 
   # Compare two pipelines to pinpoint exact WHERE filter or formula divergences:
   datagraph-slicer flow --metric <metric_name> --from <pipeline_a> --to <pipeline_b> --db "$GRAPH"
@@ -110,3 +111,15 @@ datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_order_fulfillment_re
    - Every `RELATIONSHIPS` entry must point from `child_alias (fk_cols) REFERENCES parent_alias (pk_cols)` where `parent_alias` declares `PRIMARY KEY (pk_cols)` in `TABLES`, with no self-references or cycles.
 5. **PII Governance (`SV_METADATA_PII_LEAK`)**:
    - Never expose unmasked PII (`email`, `ssn`, `tax_id`, `phone`, `ipv4`) in `DIMENSIONS`, `FACTS`, `sample_values`, or `verified_queries`.
+
+## Working with codegraph-slicer (data ↔ code links)
+
+`codegraph-slicer` is the sister tool for application code (Python, Java, TypeScript, JavaScript, C#, Go, Rust). Use both when a task crosses the boundary between warehouse objects and the code that queries them, such as renaming or retyping a column, changing a model's grain, deprecating a table, or tracing a wrong number back through the service that serves it.
+
+**The link is the table or model name, and neither tool follows it.** `impact` here stops at dbt models, Semantic Views, Cortex Agents, and liveboards; it doesn't see application code that queries the table. `codegraph-slicer` doesn't parse SQL inside string literals, so it can't find those callers from the table name either. You bridge the two by hand:
+
+- **Data → code** (a table, model, or column is changing): run `datagraph-slicer impact <model> --db "$DATAGRAPH_DB"` for the warehouse side, then `grep -rnw '<model_name>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' --include='*.cs' --include='*.go' --include='*.rs' .` for the model and every downstream model `impact` lists (also the schema-qualified name and any ORM model/class mapped to the table). Run `codegraph-slicer impact <anchor> --db "$CODEGRAPH_DB" --max-depth 3` on each enclosing function for transitive callers; one `slice` only shows direct callers. For ORM models, `codegraph-slicer slice <ModelClass>` prints `<data_contracts>` with the mapped table name (JPA, SQLAlchemy; EF Core, gorm, diesel/sqlx from v0.3.19).
+- **Code → data** (a function issues SQL or calls an ORM model): take the table names from the code slice, then `datagraph-slicer slice <table> --db "$DATAGRAPH_DB" --format xml` for grain, keys, and invariants, or `datagraph-slicer flow <model>.<col> --direction backward --db "$DATAGRAPH_DB"` for column lineage.
+- **Keep two databases.** Each tool has its own schema; never point both at one SQLite file. Use `CODEGRAPH_DB` and `DATAGRAPH_DB`, and run both `sync`s from the same repo root so paths line up.
+- **PRs that touch both sides:** run this tool's `delta --fail-on breaking` for metric drift, dropped filters, and PII, and `codegraph-slicer delta` for code structure. Neither one covers the other's side.
+- **State the gap when you cite results.** A grep for a table name misses dynamically built SQL, ORMs that derive table names, and views with other names. An empty grep doesn't prove nothing in the code depends on the table.
