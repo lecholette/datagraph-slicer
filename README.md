@@ -144,7 +144,7 @@ Catalog entries match exact fully qualified names (never just leaf names), and c
 
 ## Using codegraph-slicer and datagraph-slicer Together
 
-A lot of data bugs have two halves: the application code that runs a query, and the warehouse model it reads. [`codegraph-slicer`](https://github.com/lecholette/codegraph-slicer) indexes the code (Python, Java, TypeScript, JavaScript). [`datagraph-slicer`](https://github.com/lecholette/datagraph-slicer) indexes the warehouse (`dbt` models, SQL, `DDL.csv`, Snowflake Semantic Views, Cortex Analyst YAML). Use both when a change crosses that line, for example renaming or retyping a column, changing a model's grain, deprecating a table, or tracing a wrong number in an API response back to its source.
+A lot of data bugs have two halves: the application code that runs a query, and the warehouse model it reads. [`codegraph-slicer`](https://github.com/lecholette/codegraph-slicer) indexes the code (Python, Java, TypeScript, JavaScript, C#, Go, Rust). [`datagraph-slicer`](https://github.com/lecholette/datagraph-slicer) indexes the warehouse (`dbt` models, SQL, `DDL.csv`, Snowflake Semantic Views, Cortex Analyst YAML). Use both when a change crosses that line, for example renaming or retyping a column, changing a model's grain, deprecating a table, or tracing a wrong number in an API response back to its source.
 
 ### Why you need both
 
@@ -173,7 +173,7 @@ datagraph-slicer impact fct_orders --db "$DATAGRAPH_DB"
 
 # The bridge: find the code that names the table, plus each downstream model impact listed
 # (also try the schema-qualified name and any ORM class)
-grep -rnwE 'fct_orders|<downstream_model>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' .
+grep -rnwE 'fct_orders|<downstream_model>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' --include='*.cs' --include='*.go' --include='*.rs' .
 
 # Code side: transitive callers of each function the grep found (a single slice only shows direct callers)
 codegraph-slicer impact app/revenue.py:load_revenue --db "$CODEGRAPH_DB" --max-depth 3 --format markdown
