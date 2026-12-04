@@ -1,0 +1,98 @@
+version: 2
+
+exposures:
+  - name: FINANCE_ANALYST_AGENT
+    type: cortex_agent
+    owner:
+      name: Enterprise Data Platform
+      email: data-platform@example.com
+    description: "Snowflake Cortex Agent serving Investor Relations, Booking Revenue, and Commerce Ledger queries"
+    depends_on:
+      - ref('SV_FINANCE_IR')
+      - ref('SV_ORDER_REVENUE')
+      - ref('SV_LEDGER_REVENUE')
+
+  - name: ts_exec_revenue_liveboard
+    type: thoughtspot_liveboard
+    description: "Executive Daily Revenue Flash Liveboard"
+    depends_on:
+      - ref('SV_LEDGER_REVENUE')
+
+  - name: ts_booking_margin_liveboard
+    type: thoughtspot_liveboard
+    description: "Order Fulfillment Gross & Net Margin Liveboard"
+    depends_on:
+      - ref('SV_ORDER_REVENUE')
+
+  - name: ts_commerce_ledger_audit
+    type: thoughtspot_liveboard
+    description: "Commerce Ledger Settlement Audit Liveboard"
+    depends_on:
+      - ref('fact_subscription_ledger_revenue')
+
+  - name: ts_card_interchange_yield
+    type: thoughtspot_liveboard
+    description: "Expense Card Interchange Yield Liveboard"
+    depends_on:
+      - ref('SV_LEDGER_REVENUE')
+
+  - name: ts_regional_booking_pacing
+    type: thoughtspot_liveboard
+    description: "Regional Order Fulfillment Revenue Pacing"
+    depends_on:
+      - ref('SV_ORDER_REVENUE')
+
+  - name: ts_enterprise_cohort_revenue
+    type: thoughtspot_liveboard
+    description: "Enterprise Segment Booking Revenue Liveboard"
+    depends_on:
+      - ref('SV_ORDER_REVENUE')
+
+  - name: ts_fx_exposure_attribution
+    type: thoughtspot_liveboard
+    description: "FX Currency Conversion Revenue Impact Liveboard"
+    depends_on:
+      - ref('fact_subscription_ledger_revenue')
+
+  - name: ts_void_cancellation_leakage
+    type: thoughtspot_liveboard
+    description: "Voided Booking Revenue Leakage Liveboard"
+    depends_on:
+      - ref('fact_subscription_ledger_revenue')
+
+  - name: ts_supplier_commission_take_rate
+    type: thoughtspot_liveboard
+    description: "Supplier Take Rate & Net Revenue Liveboard"
+    depends_on:
+      - ref('SV_ORDER_REVENUE')
+
+  - name: ts_monthly_close_flash
+    type: thoughtspot_liveboard
+    description: "Accounting Monthly Close Revenue Flash"
+    depends_on:
+      - ref('SV_LEDGER_REVENUE')
+
+  - name: st_cfo_daily_pulse
+    type: streamlit_liveboard
+    description: "Streamlit CFO Daily Revenue Pulse App"
+    depends_on:
+      - ref('SV_LEDGER_REVENUE')
+
+  - name: st_revops_booking_inspector
+    type: streamlit_liveboard
+    description: "Streamlit RevOps Booking Inspector"
+    depends_on:
+      - ref('SV_ORDER_REVENUE')
+
+  - name: st_treasury_fx_reconciler
+    type: streamlit_liveboard
+    description: "Streamlit Treasury FX Settlement Reconciler"
+    depends_on:
+      - ref('fact_subscription_ledger_revenue')
+
+  - name: st_fpna_arr_vs_usage_bridge
+    type: streamlit_liveboard
+    description: "Streamlit FP&A ARR vs Usage Revenue Bridge"
+    depends_on:
+      - ref('SV_LEDGER_REVENUE')
+      - ref('SV_FINANCE_IR')
