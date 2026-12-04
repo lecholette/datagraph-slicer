@@ -187,6 +187,8 @@ datagraph-slicer slice fct_orders --db "$DATAGRAPH_DB" --format xml        # gra
 datagraph-slicer flow fct_orders.amount --direction backward --db "$DATAGRAPH_DB"   # where the column comes from
 ```
 
+When the code reaches the table through an ORM model rather than raw SQL, slice the model class. codegraph-slicer's `<data_contracts>` section gives the mapped table, its columns, and any PII columns. That table name is what to pass to `datagraph-slicer`. It covers JPA, SQLAlchemy, and, from codegraph-slicer v0.3.19, EF Core, gorm, and diesel/sqlx.
+
 **Pull requests that touch both sides:** run `codegraph-slicer delta` for code structure and `datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on breaking` for metric drift, dropped filters, and PII. Neither covers the other's side.
 
 ### Benchmarks
