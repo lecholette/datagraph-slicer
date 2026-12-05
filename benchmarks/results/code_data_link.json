@@ -279,7 +279,7 @@
       "facts": "8/8",
       "facts_found": 8,
       "facts_missing": [],
-      "tokens": 2286
+      "tokens": 2771
     },
     "c_paired_chain_callee_bodies": {
       "anchors": [
@@ -291,18 +291,18 @@
       "facts": "8/8",
       "facts_found": 8,
       "facts_missing": [],
-      "tokens": 2022
+      "tokens": 2507
     },
     "x_parts_tokens": {
       "b_paired_chain": {
-        "codegraph_slices": 1015,
+        "codegraph_slices": 1332,
         "datagraph_flow": 675,
-        "datagraph_slice": 596
+        "datagraph_slice": 764
       },
       "c_paired_chain_callee_bodies": {
-        "codegraph_slices": 751,
+        "codegraph_slices": 1068,
         "datagraph_flow": 675,
-        "datagraph_slice": 596
+        "datagraph_slice": 764
       }
     }
   },

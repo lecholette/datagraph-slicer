@@ -31,24 +31,34 @@ lineage graph: `benchmarks/results/fix_replay/*.jsonl`.
 
 | repo (HEAD) | scored | recall (in slice) | hinted (slice or coverage) | non-anchor targets in slice | non-anchor hinted | columns in slice | columns hinted | median tokens (no coverage) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| cal-itp/data-infra `warehouse/` (f38ab2b) | 11 (1 skipped) | 0.47 | **0.76** | 3/27 | **10/27** | 6/79 | 6/79 | 2,831 (2,240) |
-| tuva-health/tuva (599e953) | 7 (2 skipped) | 0.74 | 0.74 | 3/7 | 3/7 | 21/21 | 21/21 | 2,321 (1,761) |
-| openedx/aspects-dbt (d948cc1) | 2 | 0.17 | 0.17 | 1/4 | 1/4 | 0/0 | 0/0 | 1,861 (1,460) |
+| cal-itp/data-infra `warehouse/` (f38ab2b) | 10 (2 skipped) | 0.47 | **0.79** | 3/25 | **10/25** | 6/79 | 6/79 | 2,758 (2,199) |
+| tuva-health/tuva (599e953) | 6 (2 skipped) | 0.92 | 0.92 | 1/3 | 1/3 | 21/21 | 21/21 | 2,416 (1,853) |
+| openedx/aspects-dbt (d948cc1) | 5 | 0.77 | 0.77 | 1/4 | 1/4 | 10/10 | 10/10 | 889 (434) |
 | dbt-labs/jaffle-shop (5beb145) | 1 | 1.00 | 1.00 | 0/0 | 0/0 | 2/2 | 2/2 | 1,290 (926) |
 
-- Recall without the coverage block is identical on every repo (0.47 / 0.74 / 0.17 / 1.00): the
+Re-run 2026-12-05 after a review of the harness. Commit selection and anchors now come from a
+diff of test definitions (a changed `accepted_values` list, `where:` or unit-test row counts; a
+doc-only or reordered column does not), and test files are restored through git. Against the first
+run: aspects-dbt went from 2 to 5 scored commits (unit-test edits were invisible to the old line
+filter), tuva `11aa97b07a2e` gained `core__condition` as an anchor (its unit test changed), and
+cal-itp `9035bbc6270c` now has 17 anchors whose slice needs 4,246 tokens, so it is skipped as
+"slice failed" (over `--max-tokens`).
+
+- Recall without the coverage block is identical on every repo (0.47 / 0.92 / 0.77 / 1.00): the
   block never displaced a target from the slice, even though the reservation trims slice content
-  first (cal-itp `ad497afc69ca`: 3,954 tokens without coverage, 3,867 with).
+  first (cal-itp `ad497afc69ca`: 3,954 tokens without coverage, 3,846 with).
 - "Non-anchor" excludes targets that are the tested model itself, which a slice always contains.
-  That is the honest discovery number: the slice alone finds 7 of 38 such targets across the four
-  repos; with coverage, 14 of 38.
-- The block costs ~520 tokens in JSON (median block size 518 cal-itp, 521 tuva, 367 aspects,
-  328 jaffle-shop), about 20% of a median slice. It names a median of 5 (cal-itp) / 8 (tuva)
-  relations the slice does not contain, so "hinted" means "one of ~5-8 named places", not "found".
-- Skipped: cal-itp `ed0dc522d48f` (tested model added by the fix), tuva `14184218f025` (fix only adds
-  new models), tuva `948ff13c61bb` (only a generic test definition changed). Commits rejected before
-  replay (subject not fix-like / no test-side change / no model SQL / >15 files): cal-itp 99/19/4/1,
-  tuva 650/71/61/9, aspects 154/62/30/5, jaffle-shop 105/6/13/1.
+  That is the honest discovery number: the slice alone finds 5 of 32 such targets across the four
+  repos; with coverage, 12 of 32. All 7 gains are on cal-itp.
+- The block costs ~520 tokens in JSON (median block size 522 cal-itp, 512 tuva, 307 aspects,
+  328 jaffle-shop), roughly 20-35% of a median slice. It names a median of 4.5 (cal-itp) / 7.5
+  (tuva) relations the slice does not contain, so "hinted" means "one of a handful of named
+  places", not "found".
+- Skipped: cal-itp `ed0dc522d48f` (tested model added by the fix), cal-itp `9035bbc6270c` (slice over
+  budget), tuva `14184218f025` (fix only adds new models), tuva `948ff13c61bb` (only a generic test
+  definition changed). Commits rejected before replay (subject not fix-like / no test-side change /
+  no model SQL / >15 files): cal-itp 99/19/4/1, tuva 650/72/61/9, aspects 154/59/30/5,
+  jaffle-shop 105/6/13/1.
 
 ### Repos that could not be scored
 
@@ -59,12 +69,12 @@ lineage graph: `benchmarks/results/fix_replay/*.jsonl`.
   and the web URL returns 404.
 - tuva and aspects-dbt replaced them (public, real fix history, schema tests).
 
-## Where the 31 missed targets sit in the pre-fix lineage graph
+## Where the 27 missed targets sit in the pre-fix lineage graph
 
 | relation to the tested model | missed | hinted by coverage |
 | --- | ---: | ---: |
-| not lineage-connected (parallel fix in an unrelated model) | 9 | 0 |
-| sibling (shares an upstream, not on the anchor's path) | 8 | 0 |
+| not lineage-connected (parallel fix in an unrelated model) | 6 | 0 |
+| sibling (shares an upstream, not on the anchor's path) | 7 | 0 |
 | downstream, 1 hop | 4 | 4 |
 | downstream, 2+ hops | 6 | 0 |
 | upstream, 2 hops (cut by the token budget) | 3 | 3 |
@@ -82,11 +92,12 @@ The coverage block does not close these; gaps 1, 2 and 5 now show up in it. The 
    `DELETED` micropayments): the test is on `stg_littlepay__micropayments_v3`; the fix also changed
    four `int_payments__*` models 2 hops downstream. Coverage lists only the direct consumer
    (`int_littlepay__unioned_micropayments`). `impact` would find them; `slice` does not suggest it.
-3. **Parallel fixes across sibling models.** 17 of 31 misses. cal-itp `9035bbc6270c` changes
-   `stg_littlepay__product_data` and `stg_littlepay__settlements` (and their `_v3` twins) in one
-   pattern; only the first has a changed test. cal-itp `f6a096b98b36` converts eight
-   `*_message_age_summary` models to microbatch; one has a test. Lineage cannot reach these; a
-   name-family or shared-source hint could.
+3. **Parallel fixes across sibling models.** 13 of 27 misses. tuva `ac383ca20040` (enrollment
+   exploded per member-month): the tests changed on `core__eligibility` and `core__member_months`;
+   the fix also changed `claims_enrollment__flag_claims_with_enrollment` and its `_rx_` twin, which
+   share `normalized_input__eligibility` upstream but are not on the anchors' path. cal-itp
+   `f6a096b98b36` converts eight `*_message_age_summary` models to microbatch; one has a test.
+   Lineage cannot reach these; a name-family or shared-source hint could.
 4. **Refs inside macro arguments are dropped from lineage.** When a model's Jinja cannot be rendered
    (`jinja_opaque`, 445 of 680 cal-itp models), the regex fallback only captures bare
    `{{ ref('x') }}`. On cal-itp HEAD, 85 of 1,096 `ref()`/`source()` calls (36 models) are missing
@@ -100,7 +111,8 @@ The coverage block does not close these; gaps 1, 2 and 5 now show up in it. The 
    Now: `budget.dropped` and a `frontier` entry naming it.
 6. **Jinja placeholders look like real SQL (now flagged).** jaffle-shop `stg_orders`: the slice
    listed `subtotal = 1`, `order_total = 1` because unrendered `{{ cents_to_dollars(...) }}` calls are
-   replaced with `1`. Coverage now says "4 column expressions shown as 1 are placeholders" and names
+   replaced with `1`. Coverage now says "4 column expressions contain unrendered Jinja (shown as 1)" (only projections
+   whose source text holds `{{ }}`, not genuine constants) and names
    `macros/cents_to_dollars.sql`.
 7. **Long models lose their SQL silently (now flagged).** `sql_definition` is omitted above 2,000
    characters; 291 of 680 indexed cal-itp models exceed it (e.g. `int_payments__refunds_deduped`, 10,380
