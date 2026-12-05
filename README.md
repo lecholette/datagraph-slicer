@@ -91,7 +91,7 @@ datagraph-slicer slice --root /path/to/warehouse fact_orders --format hybrid --m
 datagraph-slicer slice --repo owner/warehouse --ref main --no-callers fact_orders --format hybrid
 ```
 
-Every slice ends with a `coverage` block (in all four formats, counted inside `--max-tokens`, omitted when empty, `--no-coverage` to drop it) that says where the slice stopped: `frontier` models just past the 2 upstream hops (and the anchor's unexpanded downstream consumers), `unresolved` `ref()`s, tables, undeclared sources, unrendered macros, and unbound columns with up to three name-matched candidates, `incomplete` models (Jinja placeholder columns, `SELECT *` from upstream, SQL too long to embed), `anchor_fallbacks`, `budget.dropped`, and ready-to-run `next` anchors. `bench/fix_replay.py` replays real dbt fix commits to measure it; see [`bench/RESULTS.md`](bench/RESULTS.md).
+Every slice ends with a `coverage` block (in all four formats, counted inside `--max-tokens`, omitted when empty, `--no-coverage` to drop it) that says where the slice stopped: `frontier` models just past the 2 upstream hops (and the anchor's unexpanded downstream consumers), `unresolved` `ref()`s, tables, undeclared sources, unrendered macros, and unbound columns with up to three name-matched candidates, `incomplete` models (Jinja placeholder columns, `SELECT *` from upstream, SQL too long to embed), `anchor_fallbacks`, `budget.dropped`, and ready-to-run `next` anchors. `benchmarks/run_fix_replay_bench.py` replays real dbt fix commits to measure it; see [`docs/fix_replay_results_2026.md`](docs/fix_replay_results_2026.md).
 
 #### 3. Trace Column Lineage & Downstream Blast Radius (`flow` & `impact`)
 
