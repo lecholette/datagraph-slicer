@@ -2689,7 +2689,19 @@ def _extract_workspace_impl(
         if e.source_id.startswith("physical_ref:"):
             raw_ref = e.source_id.split(":", 1)[1]
             resolved_phys = name_lookup.get(raw_ref.lower()) or name_lookup.get(raw_ref.split(".")[-1].lower())
-            if not resolved_phys or resolved_phys == e.target_id:
+            if not resolved_phys:
+                # Record the dropped lineage edge so a slice can say where it stops.
+                target_node = nodes.get(e.target_id)
+                diagnostics.append(
+                    Diagnostic(
+                        code="UNRESOLVED_RELATION",
+                        file_path=target_node.file_path if target_node else "",
+                        node_id=e.target_id,
+                        message=raw_ref,
+                    )
+                )
+                continue
+            if resolved_phys == e.target_id:
                 continue
             filtered_edges.append(
                 DataEdge(

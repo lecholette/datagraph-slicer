@@ -4,7 +4,7 @@
 
 `datagraph-slicer` builds a fast (`<50ms`), deterministic SQLite graph of your data warehouse—covering `dbt` SQL/Jinja models, `schema.yml` and `sources.yml` metadata, Snowflake `DDL.csv` and `.sql` schemas, MySQL OLTP DDL/migrations, Snowflake `CREATE SEMANTIC VIEW` definitions, Cortex Analyst YAML models, and BI exposures. From that graph, agents and CI pipelines can route natural-language questions (`route`), extract token-budgeted context slices (`slice`), trace column-level CTE lineage (`flow`), inspect downstream blast radius (`impact`), validate semantic definitions offline (`validate`), and block breaking metric drift in pull requests (`delta`).
 
-**`v0.4.1`** · Python 3.12+ · **Snowflake SQL, `dbt` SQL/Jinja, MySQL DDL, Cortex Analyst YAML** · Apache 2.0
+**`v0.5.0`** · Python 3.12+ · **Snowflake SQL, `dbt` SQL/Jinja, MySQL DDL, Cortex Analyst YAML** · Apache 2.0
 
 ---
 
@@ -58,7 +58,7 @@ Each stage of `datagraph-slicer` builds on the previous one so structural facts 
 
 ```bash
 # Recommended: install CLI globally with uv
-uv tool install "git+https://github.com/lecholette/datagraph-slicer.git@v0.4.1"
+uv tool install "git+https://github.com/lecholette/datagraph-slicer.git@v0.5.0"
 datagraph-slicer --version
 
 # Or install from a local clone for development
@@ -90,6 +90,8 @@ datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_orders --format hybr
 datagraph-slicer slice --root /path/to/warehouse fact_orders --format hybrid --max-tokens 2000
 datagraph-slicer slice --repo owner/warehouse --ref main --no-callers fact_orders --format hybrid
 ```
+
+Every slice ends with a `coverage` block (in all four formats, counted inside `--max-tokens`, omitted when empty, `--no-coverage` to drop it) that says where the slice stopped: `frontier` models just past the 2 upstream hops (and the anchor's unexpanded downstream consumers), `unresolved` `ref()`s, tables, undeclared sources, unrendered macros, and unbound columns with up to three name-matched candidates, `incomplete` models (Jinja placeholder columns, `SELECT *` from upstream, SQL too long to embed), `anchor_fallbacks`, `budget.dropped`, and ready-to-run `next` anchors. `bench/fix_replay.py` replays real dbt fix commits to measure it; see [`bench/RESULTS.md`](bench/RESULTS.md).
 
 #### 3. Trace Column Lineage & Downstream Blast Radius (`flow` & `impact`)
 

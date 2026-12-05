@@ -102,6 +102,7 @@ def lazy_slice_data_graph(
     strict_anchors: bool = False,
     outline: bool = False,
     dialect: str = "auto",
+    no_coverage: bool = False,
 ) -> dict[str, Any]:
     """Slice bounded semantic/SQL context directly from --root or --repo without upfront full-repo sync."""
     if not targets:
@@ -249,6 +250,7 @@ def lazy_slice_data_graph(
                 strict_anchors=strict_anchors,
                 outline=outline,
                 check_freshness=False,
+                no_coverage=no_coverage,
             )
 
     cov = provider.coverage_metadata()
@@ -261,7 +263,8 @@ def lazy_slice_data_graph(
             "max_hops": max_hops,
         }
     )
-    res["coverage"] = cov
+    # Provider/exploration keys sit beside the slice coverage block (disjoint key sets).
+    res["coverage"] = {**res.get("coverage", {}), **cov}
     if fmt == "json":
         clean = {k: v for k, v in res.items() if k != "rendered"}
         res["rendered"] = json.dumps(clean, indent=2)

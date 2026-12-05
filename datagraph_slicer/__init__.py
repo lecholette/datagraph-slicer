@@ -10,7 +10,7 @@ if sys.version_info < (3, 12):
         f"datagraph-slicer requires Python 3.12+, found {sys.version.split()[0]}"
     )
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from .delta import compute_data_delta
 from .flow import trace_flow

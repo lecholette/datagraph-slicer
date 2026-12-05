@@ -18,6 +18,16 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
+from .coverage import (
+    AnchorFallback,
+    collect_coverage,
+    column_anchor_fallback,
+    coverage_markdown,
+    coverage_reserve,
+    coverage_xml_lines,
+    detect_anchor_fallback,
+    fit_coverage,
+)
 from .ingestor import DataNode, InvalidBudgetError
 from .store import DataGraphStore
 
@@ -480,12 +490,16 @@ def tokens_for_length(char_len: int) -> int:
     return max(1, math.ceil(char_len / 4))
 
 
+# XML 1.0 forbids most C0 control characters even when escaped; strip them from model text.
+_XML_INVALID_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
 def _xml_escape(text: str) -> str:
-    return saxutils.escape(str(text))
+    return saxutils.escape(_XML_INVALID_RE.sub("", str(text)))
 
 
 def _xml_attr(val: str) -> str:
-    return saxutils.quoteattr(str(val))
+    return saxutils.quoteattr(_XML_INVALID_RE.sub("", str(val)))
 
 
 def _query_semantic_view_measures(store: DataGraphStore, file_path: str) -> list[DataNode]:
@@ -499,6 +513,7 @@ def _query_semantic_view_measures(store: DataGraphStore, file_path: str) -> list
 def _append_induced_bridge_slices(
     store: DataGraphStore,
     slices: list[dict[str, Any]],
+    slice_nodes: list[DataNode],
     seen_model_ids: set[str],
     terminal_model_ids: list[str],
 ) -> None:
@@ -514,7 +529,16 @@ def _append_induced_bridge_slices(
             b_node = store.get_node(rid)
             if b_node:
                 slices.append(_build_view_or_model_slice(store, b_node))
+                slice_nodes.append(b_node)
                 seen_model_ids.add(rid)
+
+
+@dataclass
+class _CollectedSlices:
+    slices: list[dict[str, Any]]
+    nodes: list[DataNode]  # nodes[i] is the node behind slices[i]
+    target_count: int
+    fallbacks: list[AnchorFallback]
 
 
 def _collect_target_and_induced_slices(
@@ -523,9 +547,11 @@ def _collect_target_and_induced_slices(
     *,
     include_dimensions: bool = False,
     strict_anchors: bool = False,
-) -> tuple[list[dict[str, Any]], int]:
+) -> _CollectedSlices:
     """Resolve target anchors and induce any intermediate Steiner bridge slices."""
     slices: list[dict[str, Any]] = []
+    slice_nodes: list[DataNode] = []
+    fallbacks: list[AnchorFallback] = []
     seen_model_ids: set[str] = set()
     terminal_model_ids: list[str] = []
     for target in targets:
@@ -534,8 +560,23 @@ def _collect_target_and_induced_slices(
             preferred_kinds=("measure", "semantic_view", "model"),
             strict=strict_anchors,
         )
+        fallback = detect_anchor_fallback(store, target, node)
+        if node.kind in {"column", "cte"}:
+            # A column/CTE has no lineage edges of its own; slice the model that defines it.
+            parent = store.get_node(str(node.metadata.get("parent_model") or ""))
+            if parent is not None:
+                col_fallback = column_anchor_fallback(target, node, parent)
+                if fallback is not None:
+                    col_fallback = AnchorFallback(
+                        target, col_fallback.resolved, f"{fallback.reason}; {col_fallback.reason}"
+                    )
+                fallback = col_fallback
+                node = parent
+        if fallback is not None:
+            fallbacks.append(fallback)
         if node.kind == "measure":
             slices.append(_build_measure_slice(store, node, include_dimensions=include_dimensions))
+            slice_nodes.append(node)
         elif node.kind == "semantic_view":
             measures = _query_semantic_view_measures(store, node.file_path)
             if measures:
@@ -543,17 +584,143 @@ def _collect_target_and_induced_slices(
                     slices.append(
                         _build_measure_slice(store, m_node, include_dimensions=include_dimensions)
                     )
+                    slice_nodes.append(m_node)
             else:
                 slices.append(_build_view_or_model_slice(store, node))
+                slice_nodes.append(node)
                 seen_model_ids.add(node.node_id)
+        elif node.node_id in seen_model_ids:
+            continue
         else:
             slices.append(_build_view_or_model_slice(store, node))
+            slice_nodes.append(node)
             seen_model_ids.add(node.node_id)
             terminal_model_ids.append(node.node_id)
 
     target_slice_count = len(slices)
-    _append_induced_bridge_slices(store, slices, seen_model_ids, terminal_model_ids)
-    return slices, target_slice_count
+    _append_induced_bridge_slices(store, slices, slice_nodes, seen_model_ids, terminal_model_ids)
+    return _CollectedSlices(slices, slice_nodes, target_slice_count, fallbacks)
+
+
+def _note_drop(drops: dict[str, list[str]], s: dict[str, Any], part: str) -> None:
+    parts = drops.setdefault(str(s.get("metric", "")), [])
+    if part not in parts:
+        parts.append(part)
+
+
+def _compact_columns(s: dict[str, Any], drops: dict[str, list[str]]) -> None:
+    if any(c.get("expr") for c in s.get("columns", [])):
+        _note_drop(drops, s, "column expressions")
+    s["columns"] = [{"name": c["name"], "expr": "", "type": c.get("type", "")} for c in s["columns"]]
+
+
+def _fit_slices_to_budget(
+    collected: _CollectedSlices,
+    targets: list[str],
+    *,
+    fmt: str,
+    max_tokens: int,
+    budget: int,
+) -> tuple[dict[str, Any], str, int, list[str]]:
+    """Shed slice content stage by stage until the rendered slice fits ``budget`` tokens.
+
+    Returns (primary payload, rendered text, estimated tokens, budget-dropped descriptions).
+    """
+    slices = collected.slices
+    target_slice_count = collected.target_count
+    drops: dict[str, list[str]] = {}
+    primary = slices[0] if len(slices) == 1 else {"slices": slices, "metric": ",".join(targets)}
+    rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+    est_tokens = tokens_for_length(len(rendered))
+    if est_tokens > budget:
+        # Stage 1: Shed redundant non-target bridge slices, 2-hop upstream tables, and duplicate upstream column lists
+        if len(slices) > target_slice_count and target_slice_count >= 2:
+            for bridge in slices[target_slice_count:]:
+                _note_drop(drops, bridge, "bridge slice")
+            slices = slices[:target_slice_count]
+            collected.slices = slices
+            collected.nodes = collected.nodes[:target_slice_count]
+            primary = {"slices": slices, "metric": ",".join(targets)}
+        seen_up_cols: set[str] = {str(s.get("metric", "")) for s in slices}
+        for s in slices:
+            if len(s.get("verified_queries", [])) > 1:
+                _note_drop(drops, s, f"{len(s['verified_queries']) - 1} verified queries")
+                s["verified_queries"] = s["verified_queries"][:1]
+            if s.pop("dimensions", None):
+                _note_drop(drops, s, "dimensions")
+            if "sql_definition" in s:
+                s["sql_definition"] = re.sub(r"\s+", " ", str(s["sql_definition"])).strip()
+                if "columns" in s:
+                    _compact_columns(s, drops)
+            elif "columns" in s and len(s["columns"]) > 25:
+                _compact_columns(s, drops)
+            all_up = s.get("upstream_dependencies", {}).get("tables", [])
+            up_tables = [t for t in all_up if t.get("hop", 1) <= 1]
+            hop2 = [str(t.get("name", "")) for t in all_up if t.get("hop", 1) > 1]
+            if hop2:
+                _note_drop(drops, s, "hop-2 upstream " + ", ".join(hop2[:4]) + (f" (+{len(hop2) - 4})" if len(hop2) > 4 else ""))
+            for t in up_tables:
+                t_name = str(t.get("name", ""))
+                if len(slices) >= 6:
+                    t.pop("file", None)
+                if t_name in seen_up_cols:
+                    t.pop("columns", None)
+                else:
+                    seen_up_cols.add(t_name)
+            if "upstream_dependencies" in s:
+                s["upstream_dependencies"]["tables"] = up_tables
+        rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+        est_tokens = tokens_for_length(len(rendered))
+    if est_tokens > budget and len(slices) >= 6:
+        # Stage 1b: For wide multi-model slices, omit <columns> on SQL views that already embed <sql_definition>
+        for s in slices:
+            if "sql_definition" in s and s.pop("columns", None):
+                _note_drop(drops, s, "columns")
+        rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+        est_tokens = tokens_for_length(len(rendered))
+    if est_tokens > budget:
+        # Stage 2: Drop sql_definition, sample_row, and 1-hop upstream table column lists before touching target columns
+        for s in slices:
+            if s.pop("sql_definition", None):
+                _note_drop(drops, s, "sql_definition")
+            if s.pop("sample_row", None):
+                _note_drop(drops, s, "sample_row")
+            for t in s.get("upstream_dependencies", {}).get("tables", []):
+                if t.pop("columns", None):
+                    _note_drop(drops, s, "upstream column lists")
+        rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+        est_tokens = tokens_for_length(len(rendered))
+    if est_tokens > budget:
+        # Compact target columns to names only before dropping them
+        for s in slices:
+            if "columns" in s:
+                _compact_columns(s, drops)
+            if s.pop("ctes", None):
+                _note_drop(drops, s, "ctes")
+        rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+        est_tokens = tokens_for_length(len(rendered))
+    if est_tokens > budget:
+        for s in slices:
+            if s.pop("columns", None):
+                _note_drop(drops, s, "columns")
+        rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+        est_tokens = tokens_for_length(len(rendered))
+        if est_tokens > budget:
+            raise InvalidBudgetError(
+                f"semantic slice requires at least {est_tokens} tokens; rerun with --max-tokens {est_tokens}"
+            )
+    dropped = [f"{name}: {', '.join(parts)}" for name, parts in drops.items()]
+    return primary, rendered, est_tokens, dropped
+
+
+def _render_with_coverage(primary: dict[str, Any], fmt: str, max_tokens: int, block: dict[str, Any]) -> str:
+    if fmt == "json":
+        return render_slice_output({**primary, "coverage": block}, fmt="json", max_tokens=max_tokens)
+    base = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
+    if fmt == "markdown":
+        return base + "\n\n" + coverage_markdown(block)
+    head, _sep, closing = base.rpartition("\n")
+    return "\n".join([head, *coverage_xml_lines(block), closing])
 
 
 def slice_semantic_context(
@@ -566,21 +733,25 @@ def slice_semantic_context(
     check_freshness: bool = False,
     strict_anchors: bool = False,
     outline: bool = False,
+    no_coverage: bool = False,
 ) -> dict[str, Any]:
-    """Slice bounded semantic context for one or more metrics/views/tables within max_tokens."""
+    """Slice bounded semantic context for one or more metrics/views/tables within max_tokens.
+
+    Unless ``no_coverage`` is set, a ``coverage`` block (see ``coverage.py``) reporting where
+    the slice stopped is attached inside the same ``max_tokens`` budget.
+    """
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
         raise InvalidBudgetError("max_tokens must be a positive integer")
 
-    with store.read_snapshot(check_freshness=check_freshness):
-        slices, target_slice_count = _collect_target_and_induced_slices(
+    def _collect() -> _CollectedSlices:
+        collected = _collect_target_and_induced_slices(
             store,
             targets,
             include_dimensions=include_dimensions,
             strict_anchors=strict_anchors,
         )
-
         if outline:
-            for s in slices:
+            for s in collected.slices:
                 s.pop("sql_definition", None)
                 s.pop("sample_row", None)
                 s.pop("ctes", None)
@@ -589,76 +760,51 @@ def slice_semantic_context(
                         {"name": c["name"], "expr": "", "type": c.get("type", "")}
                         for c in s["columns"]
                     ]
+        return collected
 
-        primary = slices[0] if len(slices) == 1 else {"slices": slices, "metric": ",".join(targets)}
-        rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
-        est_tokens = tokens_for_length(len(rendered))
-        if est_tokens > max_tokens:
-            # Stage 1: Shed redundant non-target bridge slices, 2-hop upstream tables, and duplicate upstream column lists
-            if len(slices) > target_slice_count and target_slice_count >= 2:
-                slices = slices[:target_slice_count]
-                primary = {"slices": slices, "metric": ",".join(targets)}
-            seen_up_cols: set[str] = {str(s.get("metric", "")) for s in slices}
-            for s in slices:
-                if len(s.get("verified_queries", [])) > 1:
-                    s["verified_queries"] = s["verified_queries"][:1]
-                s.pop("dimensions", None)
-                if "sql_definition" in s:
-                    s["sql_definition"] = re.sub(r"\s+", " ", str(s["sql_definition"])).strip()
-                    if "columns" in s:
-                        s["columns"] = [{"name": c["name"], "expr": "", "type": c.get("type", "")} for c in s["columns"]]
-                elif "columns" in s and len(s["columns"]) > 25:
-                    s["columns"] = [{"name": c["name"], "expr": "", "type": c.get("type", "")} for c in s["columns"]]
-                up_tables = [
-                    t
-                    for t in s.get("upstream_dependencies", {}).get("tables", [])
-                    if t.get("hop", 1) <= 1
-                ]
-                for t in up_tables:
-                    t_name = str(t.get("name", ""))
-                    if len(slices) >= 6:
-                        t.pop("file", None)
-                    if t_name in seen_up_cols:
-                        t.pop("columns", None)
-                    else:
-                        seen_up_cols.add(t_name)
-                if "upstream_dependencies" in s:
-                    s["upstream_dependencies"]["tables"] = up_tables
-            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
-            est_tokens = tokens_for_length(len(rendered))
-        if est_tokens > max_tokens and len(slices) >= 6:
-            # Stage 1b: For wide multi-model slices, omit <columns> on SQL views that already embed <sql_definition>
-            for s in slices:
-                if "sql_definition" in s:
-                    s.pop("columns", None)
-            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
-            est_tokens = tokens_for_length(len(rendered))
-        if est_tokens > max_tokens:
-            # Stage 2: Drop sql_definition, sample_row, and 1-hop upstream table column lists before touching target columns
-            for s in slices:
-                s.pop("sql_definition", None)
-                s.pop("sample_row", None)
-                for t in s.get("upstream_dependencies", {}).get("tables", []):
-                    t.pop("columns", None)
-            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
-            est_tokens = tokens_for_length(len(rendered))
-        if est_tokens > max_tokens:
-            # Compact target columns to names only before dropping them
-            for s in slices:
-                if "columns" in s:
-                    s["columns"] = [{"name": c["name"], "expr": "", "type": c.get("type", "")} for c in s["columns"]]
-                s.pop("ctes", None)
-            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
-            est_tokens = tokens_for_length(len(rendered))
-        if est_tokens > max_tokens:
-            for s in slices:
-                s.pop("columns", None)
-            rendered = render_slice_output(primary, fmt=fmt, max_tokens=max_tokens)
-            est_tokens = tokens_for_length(len(rendered))
-            if est_tokens > max_tokens:
-                raise InvalidBudgetError(
-                    f"semantic slice requires at least {est_tokens} tokens; rerun with --max-tokens {est_tokens}"
-                )
+    reserve = coverage_reserve(max_tokens, enabled=not no_coverage)
+    with store.read_snapshot(check_freshness=check_freshness):
+        collected = _collect()
+        try:
+            primary, rendered, est_tokens, dropped = _fit_slices_to_budget(
+                collected, targets, fmt=fmt, max_tokens=max_tokens, budget=max_tokens - reserve
+            )
+        except InvalidBudgetError:
+            if not reserve:
+                raise
+            # Required content needs the reservation: fall back to leftover-only coverage.
+            collected = _collect()
+            primary, rendered, est_tokens, dropped = _fit_slices_to_budget(
+                collected, targets, fmt=fmt, max_tokens=max_tokens, budget=max_tokens
+            )
+
+        if not no_coverage:
+            record = collect_coverage(
+                store,
+                slice_nodes=collected.nodes,
+                shown_upstream=[
+                    {
+                        str(t.get("name", "")).lower()
+                        for t in [
+                            *s.get("upstream_dependencies", {}).get("tables", []),
+                            *s.get("upstream_dependencies", {}).get("views", []),
+                        ]
+                    }
+                    for s in collected.slices
+                ],
+                fallbacks=collected.fallbacks,
+                dropped=dropped,
+            )
+            block = fit_coverage(
+                record,
+                fmt=fmt,
+                fits=lambda b: tokens_for_length(len(_render_with_coverage(primary, fmt, max_tokens, b))) <= max_tokens,
+                tokens=lambda text: tokens_for_length(len(text)),
+            )
+            if block is not None:
+                rendered = _render_with_coverage(primary, fmt, max_tokens, block)
+                est_tokens = tokens_for_length(len(rendered))
+                primary["coverage"] = block
         primary["tokens"] = est_tokens
         primary["rendered"] = rendered
         return primary
