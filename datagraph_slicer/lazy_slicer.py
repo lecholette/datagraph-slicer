@@ -241,6 +241,18 @@ def lazy_slice_data_graph(
                         for e in extraction.edges
                     ],
                 )
+            cov = provider.coverage_metadata()
+            cov.update(
+                {
+                    "mode": "lazy_target_seeded",
+                    "caller_discovery": caller_discovery,
+                    "explored_files": len(fetched_blobs),
+                    "max_files": max_files,
+                    "max_hops": max_hops,
+                }
+            )
+            # Provider/exploration keys sit beside the slice coverage block (disjoint key sets)
+            # and are budgeted with it, so JSON output stays within max_tokens.
             res = slice_semantic_context(
                 store,
                 slice_anchors,
@@ -251,21 +263,7 @@ def lazy_slice_data_graph(
                 outline=outline,
                 check_freshness=False,
                 no_coverage=no_coverage,
+                coverage_extra=cov,
             )
 
-    cov = provider.coverage_metadata()
-    cov.update(
-        {
-            "mode": "lazy_target_seeded",
-            "caller_discovery": caller_discovery,
-            "explored_files": len(fetched_blobs),
-            "max_files": max_files,
-            "max_hops": max_hops,
-        }
-    )
-    # Provider/exploration keys sit beside the slice coverage block (disjoint key sets).
-    res["coverage"] = {**res.get("coverage", {}), **cov}
-    if fmt == "json":
-        clean = {k: v for k, v in res.items() if k != "rendered"}
-        res["rendered"] = json.dumps(clean, indent=2)
     return res

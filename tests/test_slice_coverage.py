@@ -149,7 +149,7 @@ class TestUnresolved(CoverageFixture):
         self.assertEqual(macros[0]["name"], "cents_to_dollars")
         self.assertEqual(macros[0]["candidates"], ["macros/cents_to_dollars.sql"])
         reasons = [i["reason"] for i in cov["incomplete"] if i["node"] == "stg_orders"]
-        self.assertTrue(any("shown as 1 are placeholders: amount_usd" in r for r in reasons), reasons)
+        self.assertTrue(any("contain unrendered Jinja (shown as 1): amount_usd" in r for r in reasons), reasons)
 
     def test_select_star_from_ref_marks_model_incomplete(self):
         cov = self.slice("int_orders")["coverage"]

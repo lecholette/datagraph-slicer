@@ -539,6 +539,7 @@ class _CollectedSlices:
     nodes: list[DataNode]  # nodes[i] is the node behind slices[i]
     target_count: int
     fallbacks: list[AnchorFallback]
+    anchors: list[DataNode]  # resolved anchor per target (after the column -> model swap)
 
 
 def _collect_target_and_induced_slices(
@@ -552,6 +553,7 @@ def _collect_target_and_induced_slices(
     slices: list[dict[str, Any]] = []
     slice_nodes: list[DataNode] = []
     fallbacks: list[AnchorFallback] = []
+    anchor_nodes: list[DataNode] = []
     seen_model_ids: set[str] = set()
     terminal_model_ids: list[str] = []
     for target in targets:
@@ -574,6 +576,7 @@ def _collect_target_and_induced_slices(
                 node = parent
         if fallback is not None:
             fallbacks.append(fallback)
+        anchor_nodes.append(node)
         if node.kind == "measure":
             slices.append(_build_measure_slice(store, node, include_dimensions=include_dimensions))
             slice_nodes.append(node)
@@ -599,7 +602,7 @@ def _collect_target_and_induced_slices(
 
     target_slice_count = len(slices)
     _append_induced_bridge_slices(store, slices, slice_nodes, seen_model_ids, terminal_model_ids)
-    return _CollectedSlices(slices, slice_nodes, target_slice_count, fallbacks)
+    return _CollectedSlices(slices, slice_nodes, target_slice_count, fallbacks, anchor_nodes)
 
 
 def _note_drop(drops: dict[str, list[str]], s: dict[str, Any], part: str) -> None:
@@ -734,11 +737,14 @@ def slice_semantic_context(
     strict_anchors: bool = False,
     outline: bool = False,
     no_coverage: bool = False,
+    coverage_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Slice bounded semantic context for one or more metrics/views/tables within max_tokens.
 
     Unless ``no_coverage`` is set, a ``coverage`` block (see ``coverage.py``) reporting where
-    the slice stopped is attached inside the same ``max_tokens`` budget.
+    the slice stopped is attached inside the same ``max_tokens`` budget. ``coverage_extra``
+    (lazy-mode provider metadata) is always merged into ``coverage``; JSON output renders it,
+    and the budget accounts for it.
     """
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
         raise InvalidBudgetError("max_tokens must be a positive integer")
@@ -762,12 +768,15 @@ def slice_semantic_context(
                     ]
         return collected
 
+    extra = dict(coverage_extra or {})
+    # JSON renders the extra keys inside "coverage"; hold their cost out of the slice budget.
+    extra_cost = tokens_for_length(len(json.dumps({"coverage": extra}, indent=2))) + 2 if extra and fmt == "json" else 0
     reserve = coverage_reserve(max_tokens, enabled=not no_coverage)
     with store.read_snapshot(check_freshness=check_freshness):
         collected = _collect()
         try:
             primary, rendered, est_tokens, dropped = _fit_slices_to_budget(
-                collected, targets, fmt=fmt, max_tokens=max_tokens, budget=max_tokens - reserve
+                collected, targets, fmt=fmt, max_tokens=max_tokens, budget=max_tokens - reserve - extra_cost
             )
         except InvalidBudgetError:
             if not reserve:
@@ -775,9 +784,17 @@ def slice_semantic_context(
             # Required content needs the reservation: fall back to leftover-only coverage.
             collected = _collect()
             primary, rendered, est_tokens, dropped = _fit_slices_to_budget(
-                collected, targets, fmt=fmt, max_tokens=max_tokens, budget=max_tokens
+                collected, targets, fmt=fmt, max_tokens=max_tokens, budget=max_tokens - extra_cost
             )
 
+        def _final(block: dict[str, Any] | None) -> str:
+            if fmt == "json" and (block or extra):
+                return _render_with_coverage(primary, fmt, max_tokens, {**(block or {}), **extra})
+            if block:
+                return _render_with_coverage(primary, fmt, max_tokens, block)
+            return rendered
+
+        block: dict[str, Any] | None = None
         if not no_coverage:
             record = collect_coverage(
                 store,
@@ -794,17 +811,22 @@ def slice_semantic_context(
                 ],
                 fallbacks=collected.fallbacks,
                 dropped=dropped,
+                anchor_nodes=collected.anchors,
             )
             block = fit_coverage(
                 record,
                 fmt=fmt,
-                fits=lambda b: tokens_for_length(len(_render_with_coverage(primary, fmt, max_tokens, b))) <= max_tokens,
+                fits=lambda b: tokens_for_length(len(_final(b))) <= max_tokens,
                 tokens=lambda text: tokens_for_length(len(text)),
             )
-            if block is not None:
-                rendered = _render_with_coverage(primary, fmt, max_tokens, block)
-                est_tokens = tokens_for_length(len(rendered))
-                primary["coverage"] = block
+        rendered = _final(block)
+        est_tokens = tokens_for_length(len(rendered))
+        if est_tokens > max_tokens:
+            raise InvalidBudgetError(
+                f"semantic slice requires at least {est_tokens} tokens; rerun with --max-tokens {est_tokens}"
+            )
+        if block or extra:
+            primary["coverage"] = {**(block or {}), **extra}
         primary["tokens"] = est_tokens
         primary["rendered"] = rendered
         return primary

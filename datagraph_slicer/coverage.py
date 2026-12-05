@@ -33,10 +33,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from xml.sax import saxutils
 
-import sqlglot
-from sqlglot import exp
-from sqlglot.errors import SqlglotError
-
 from .ingestor import DataNode
 from .store import DataGraphStore
 
@@ -58,6 +54,12 @@ _NEXT_CAP = 3
 _NAME_LIST_CAP = 4
 
 _LINEAGE_KINDS = ("model", "source", "semantic_view")
+# Kind prefixes accepted by DataGraphStore.resolve_anchor (a preference there, a request here).
+_PREFIX_KINDS = {
+    "metric": "measure", "measure": "measure", "dim": "dimension", "dimension": "dimension",
+    "view": "semantic_view", "semantic_view": "semantic_view", "table": "model", "model": "model",
+    "source": "source", "col": "column", "column": "column", "cte": "cte", "exposure": "exposure",
+}
 _DOWNSTREAM_EDGE_KINDS = ("DEPENDS_ON", "EXPOSES")
 _JINJA_BUILTINS = frozenset(
     {"ref", "source", "config", "var", "is_incremental", "this", "env_var", "log", "return", "adapter",
@@ -286,7 +288,8 @@ def _column_candidates(graph: _Graph, model_id: str, leaf: str) -> tuple[str, ..
 def _local_aliases(store: DataGraphStore, model: DataNode) -> set[str]:
     aliases: set[str] = set()
     for r in store.rows(
-        "SELECT name, metadata_json FROM nodes WHERE kind = 'cte' AND file_path = ?", (model.file_path,)
+        "SELECT name, metadata_json FROM nodes WHERE kind = 'cte' AND json_extract(metadata_json, '$.parent_model') = ?",
+        (model.node_id,),
     ):
         aliases.add(str(r["name"]).lower())
         for proj in json.loads(r["metadata_json"] or "{}").get("projections", []):
@@ -301,11 +304,11 @@ def _unbound_columns(graph: _Graph, model: DataNode) -> list[UnresolvedEntry]:
         SELECT DISTINCT e.source_id FROM edges e
         JOIN nodes c ON c.node_id = e.target_id
         LEFT JOIN nodes s ON s.node_id = e.source_id
-        WHERE c.kind = 'column' AND c.file_path = ? AND s.node_id IS NULL
+        WHERE c.kind = 'column' AND json_extract(c.metadata_json, '$.parent_model') = ? AND s.node_id IS NULL
           AND e.kind IN ('PROJECTS_COLUMN', 'AGGREGATES_COLUMN')
         ORDER BY e.source_id
         """,
-        (model.file_path,),
+        (model.node_id,),
     )
     if not rows:
         return []
@@ -378,10 +381,10 @@ def _unresolved_for(graph: _Graph, model: DataNode, *, include_columns: bool) ->
         )
     for up in real_ups:
         up_node = graph.node(up)
-        if up_node and up_node.kind == "source" and not up_node.file_path.endswith((".yml", ".yaml")):
+        if up_node and up_node.kind == "source" and up_node.metadata.get("declared") is False:
             cands = rank_relation_candidates(graph, up_node.name, exclude={up})
             entries.append(
-                UnresolvedEntry(_label(model), "source", up_node.qualified_name, cands, "not declared in a sources yml")
+                UnresolvedEntry(_label(model), "source", up_node.qualified_name, cands, "not declared in a sources yml or manifest")
             )
     if model.metadata.get("ingest_mode") == "opaque":
         entries.extend(_macro_entries(graph, model))
@@ -390,74 +393,18 @@ def _unresolved_for(graph: _Graph, model: DataNode, *, include_columns: bool) ->
     return entries
 
 
-def _star_targets(select: exp.Select) -> tuple[bool, list[str]]:
-    """(has a star projection, relation names the stars expand) for one SELECT."""
-    tables = [t for t in select.find_all(exp.Table) if t.name]
-    by_alias = {t.alias_or_name.lower(): t.name for t in tables}
-    targets: list[str] = []
-    has_star = False
-    for proj in select.expressions:
-        if isinstance(proj, exp.Star):
-            has_star = True
-            targets.extend(t.name for t in tables)
-        elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
-            has_star = True
-            qual = str(proj.table or "").lower()
-            targets.append(by_alias.get(qual, qual) if qual else "")
-    return has_star, [t for t in targets if t]
-
-
-def _star_sources(graph: _Graph, model: DataNode) -> list[str]:
-    """External relations whose columns reach the model's output only through ``SELECT *``.
-
-    A CTE is lossy when it star-selects an external relation (its columns are unknown at
-    parse time) or another lossy CTE. The model's column list is incomplete when a CTE no
-    other CTE reads (the one the final SELECT reads) is lossy. Returns [] when complete.
-    """
-    ctes: list[tuple[str, exp.Select | None]] = []
-    for r in graph.store.rows(
-        "SELECT name, sql_text FROM nodes WHERE kind = 'cte' AND file_path = ? ORDER BY rowid",
-        (model.file_path,),
-    ):
-        try:
-            tree = sqlglot.parse_one(str(r["sql_text"] or ""), read="snowflake")
-        except SqlglotError:
-            tree = None
-        select = tree if isinstance(tree, exp.Select) else (tree.find(exp.Select) if tree is not None else None)
-        ctes.append((str(r["name"]).lower(), select))
-    ups = [n for n in (graph.node(u) for u in graph.ups(model.node_id)[0]) if n]
-    rendered_names: dict[str, str] = {}
-    for up in ups:
-        rendered_names[up.name.lower()] = _label(up)
+def _wildcard_labels(graph: _Graph, model: DataNode) -> list[str]:
+    """Display names for the relations the extractor found reaching the output only via ``SELECT *``."""
+    rendered: dict[str, str] = {}
+    for up in (graph.node(u) for u in graph.ups(model.node_id)[0]):
+        if up is None:
+            continue
+        rendered[up.name.lower()] = _label(up)
         src = str(up.metadata.get("source_name") or "")
         if up.kind == "source" and src:
-            rendered_names[f"{src}__{up.name}".lower()] = _label(up)
-    if not ctes:
-        return [_label(n) for n in ups]
-    local = {name for name, _ in ctes}
-    lossy: dict[str, list[str]] = {}
-    referenced: set[str] = set()
-    for name, select in ctes:
-        if select is None:
-            continue
-        referenced.update(t.name.lower() for t in select.find_all(exp.Table) if t.name.lower() in local)
-        has_star, targets = _star_targets(select)
-        if not has_star:
-            continue
-        roots: list[str] = []
-        for t in targets:
-            key = t.lower()
-            if key in lossy:
-                roots.extend(lossy[key])
-            elif key not in local:
-                roots.append(rendered_names.get(key, t))
-        if roots:
-            lossy[name] = list(dict.fromkeys(roots))
-    terminal = [name for name, _ in ctes if name not in referenced]
-    out: list[str] = []
-    for name in terminal:
-        out.extend(lossy.get(name, []))
-    return list(dict.fromkeys(out))
+            rendered[f"{src}__{up.name}".lower()] = _label(up)
+    names = [str(n) for n in model.metadata.get("wildcard_sources") or []]
+    return list(dict.fromkeys(rendered.get(n.lower(), n) for n in names))
 
 
 def _incomplete_for(graph: _Graph, model: DataNode) -> list[IncompleteEntry]:
@@ -465,24 +412,17 @@ def _incomplete_for(graph: _Graph, model: DataNode) -> list[IncompleteEntry]:
     meta = model.metadata
     label = _label(model)
     if meta.get("ingest_mode") == "opaque":
-        placeholders = [
-            str(r["name"])
-            for r in graph.store.rows(
-                "SELECT name, formula FROM nodes WHERE kind = 'column' AND file_path = ? ORDER BY rowid",
-                (model.file_path,),
-            )
-            if str(r["formula"] or "").strip() == "1"
-        ]
-        if placeholders:
+        jinja_cols = [str(c) for c in meta.get("jinja_columns") or []]
+        if jinja_cols:
             reason = (
-                f"Jinja not rendered; {len(placeholders)} column expressions shown as 1 are placeholders: "
-                + _short_list(placeholders)
+                f"Jinja not rendered; {len(jinja_cols)} column expressions contain unrendered Jinja (shown as 1): "
+                + _short_list(jinja_cols)
             )
         else:
-            reason = "Jinja not rendered; lineage came from a regex fallback"
+            reason = "Jinja not rendered; lineage came from a regex fallback and column expressions may be partial"
         entries.append(IncompleteEntry(label, reason))
     elif meta.get("schema_complete") is False and model.kind == "model" and not meta.get("ddl_table"):
-        stars = _star_sources(graph, model)
+        stars = _wildcard_labels(graph, model)
         if stars:
             entries.append(IncompleteEntry(label, f"SELECT * from {_short_list(stars)}: inherited columns not listed"))
     for d in graph.store.rows(
@@ -512,11 +452,14 @@ def collect_coverage(
     shown_upstream: list[set[str]],
     fallbacks: list[AnchorFallback],
     dropped: list[str],
+    anchor_nodes: list[DataNode] | None = None,
 ) -> SliceCoverage:
     """Gather the untrimmed coverage record for a finished slice (all DB reads happen here).
 
     ``slice_nodes[i]`` is the node behind the i-th emitted slice; ``shown_upstream[i]`` the
     lowercase names of upstream relations that slice still lists after budget trimming.
+    ``anchor_nodes`` are the resolved anchors (a semantic-view anchor emits its measures as
+    sections, but the view's own consumers still belong on the frontier).
     """
     graph = _Graph(store)
     included: set[str] = set()
@@ -549,7 +492,9 @@ def collect_coverage(
                         nxt.append(up)
             layer = nxt
 
-    slice_ids = {n.node_id for n in slice_nodes}
+    for anchor in anchor_nodes or []:
+        _add(anchor.node_id, 0)
+    slice_ids = {n.node_id for n in slice_nodes} | {n.node_id for n in anchor_nodes or []}
     frontier: list[tuple[int, int, str, FrontierEntry]] = []
     frontier_omitted = 0
     for nid in sorted(included):
@@ -633,18 +578,31 @@ def detect_anchor_fallback(store: DataGraphStore, anchor: str, node: DataNode) -
     raw = anchor.strip()
     if store.get_node(raw) is not None:
         return None
-    clean = raw.split(":", 1)[1] if re.match(r"^[a-z_]+:", raw, re.IGNORECASE) else raw
-    if clean.lower() in {node.qualified_name.lower(), node.node_id.lower()} or node.node_id.lower().endswith(
-        ":" + clean.lower()
+    prefix, sep, rest = raw.partition(":")
+    expected = _PREFIX_KINDS.get(prefix.lower()) if sep else None
+    clean = rest if expected else raw
+    kind_reason = (
+        f"requested {prefix.lower()} but resolved a {node.kind}" if expected and node.kind != expected else ""
+    )
+    if not kind_reason and (
+        clean.lower() in {node.qualified_name.lower(), node.node_id.lower()}
+        or node.node_id.lower().endswith(":" + clean.lower())
     ):
         return None
     reasons: list[str] = []
     leaf = clean.split(".")[-1].lower()
+    if kind_reason:
+        reasons.append(kind_reason)
     if "." in clean:
         qualifier = clean.rsplit(".", 1)[0]
         haystack = f"{node.qualified_name} {node.node_id} {node.metadata.get('parent_model', '')}".lower()
-        if qualifier.lower().split(".")[-1] not in re.split(r"[^a-z0-9_]+", haystack):
-            reasons.append(f"qualifier {qualifier} did not match; matched leaf name {leaf}")
+        tokens = set(re.split(r"[^a-z0-9_]+", haystack))
+        missing = [part for part in qualifier.split(".") if part.lower() not in tokens]
+        if missing:
+            reasons.append(
+                f"qualifier {qualifier} did not match ({', '.join(missing)} not in {node.qualified_name}); "
+                f"matched leaf name {leaf}"
+            )
     if node.name.lower() != leaf:
         reasons.append("matched a measure synonym")
     # Resolved by leaf name: say when the pick was one of several same-kind nodes.
