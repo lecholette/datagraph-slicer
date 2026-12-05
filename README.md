@@ -4,7 +4,7 @@
 
 `datagraph-slicer` builds a fast (`<50ms`), deterministic SQLite graph of your data warehouse—covering `dbt` SQL/Jinja models, `schema.yml` and `sources.yml` metadata, Snowflake `DDL.csv` and `.sql` schemas, MySQL OLTP DDL/migrations, Snowflake `CREATE SEMANTIC VIEW` definitions, Cortex Analyst YAML models, and BI exposures. From that graph, agents and CI pipelines can route natural-language questions (`route`), extract token-budgeted context slices (`slice`), trace column-level CTE lineage (`flow`), inspect downstream blast radius (`impact`), validate semantic definitions offline (`validate`), and block breaking metric drift in pull requests (`delta`).
 
-**`v0.4.1`** · Python 3.12+ · **Snowflake SQL, `dbt` SQL/Jinja, MySQL DDL, Cortex Analyst YAML** · Apache 2.0
+**`v0.5.0`** · Python 3.12+ · **Snowflake SQL, `dbt` SQL/Jinja, MySQL DDL, Cortex Analyst YAML** · Apache 2.0
 
 ---
 
@@ -58,7 +58,7 @@ Each stage of `datagraph-slicer` builds on the previous one so structural facts 
 
 ```bash
 # Recommended: install CLI globally with uv
-uv tool install "git+https://github.com/lecholette/datagraph-slicer.git@v0.4.1"
+uv tool install "git+https://github.com/lecholette/datagraph-slicer.git@v0.5.0"
 datagraph-slicer --version
 
 # Or install from a local clone for development
@@ -90,6 +90,15 @@ datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_orders --format hybr
 datagraph-slicer slice --root /path/to/warehouse fact_orders --format hybrid --max-tokens 2000
 datagraph-slicer slice --repo owner/warehouse --ref main --no-callers fact_orders --format hybrid
 ```
+
+Every slice ends with a `coverage` block (in all four formats, counted inside `--max-tokens`, omitted when empty, `--no-coverage` to drop it) that says where the slice stopped: `frontier` models just past the 2 upstream hops (and the anchor's unexpanded downstream consumers), `unresolved` `ref()`s, tables, undeclared sources, unrendered macros, and unbound columns with up to three name-matched candidates, `incomplete` models (Jinja placeholder columns, `SELECT *` from upstream, SQL too long to embed), `anchor_fallbacks`, `budget.dropped`, and ready-to-run `next` anchors. `benchmarks/run_fix_replay_bench.py` replays real dbt fix commits to measure it; see [`docs/fix_replay_results_2026.md`](docs/fix_replay_results_2026.md).
+
+| Fix replay (`--max-tokens 4000`) | scored | recall (in slice) | hinted (slice or coverage) | non-anchor targets in slice / hinted | median tokens (no coverage) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| cal-itp/data-infra `warehouse/` | 10 | 0.47 | 0.79 | 3/25 / 10/25 | 2,758 (2,199) |
+| tuva-health/tuva | 6 | 0.92 | 0.92 | 1/3 / 1/3 | 2,416 (1,853) |
+| openedx/aspects-dbt | 5 | 0.77 | 0.77 | 1/4 / 1/4 | 889 (434) |
+| dbt-labs/jaffle-shop | 1 | 1.00 | 1.00 | 0/0 / 0/0 | 1,290 (926) |
 
 #### 3. Trace Column Lineage & Downstream Blast Radius (`flow` & `impact`)
 
@@ -212,10 +221,10 @@ Each tool covers one side. Pairing them found 3 more functions than codegraph al
 | Approach | Context tokens | Facts present |
 | :--- | ---: | ---: |
 | Read handler, service, DAO, the model's SQL, upstream SQL, `schema.yml` | 2,604 | 8 / 8 |
-| Both: codegraph `slice` handler → service → DAO, then datagraph `slice` + `flow` on the table it reads | 2,286 | 8 / 8 |
-| Same, with `--include-callee-bodies` on the service hop | 2,022 | 8 / 8 |
+| Both: codegraph `slice` handler → service → DAO, then datagraph `slice` + `flow` on the table it reads | 2,771 | 8 / 8 |
+| Same, with `--include-callee-bodies` on the service hop | 2,507 | 8 / 8 |
 
-Same recall, slightly fewer tokens. The read-files list was picked knowing the answer, and the paired chain follows only `app/services/` and `app/repositories/` callees.
+Same recall. Since v0.5.0 the datagraph `slice` carries its `coverage` block, which grows the paired chain by 485 tokens to about the size of reading the files (it measured 2,286 and 2,022 tokens before the block). The read-files list was picked knowing the answer, and the paired chain follows only `app/services/` and `app/repositories/` callees.
 
 Caveats: one small synthetic fixture with ground truth we wrote. Tokens measure context size, not round trips (the paired runs need several sequential CLI calls) or answer quality. Whole-file reads grow with file size and slices mostly don't, so the gap on a real codebase may be larger or smaller.
 

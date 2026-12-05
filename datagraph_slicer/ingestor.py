@@ -485,6 +485,60 @@ def _extract_select_ast_details(
     return projections, where_filters, joins, ", ".join(grain_cols), has_star
 
 
+_CTE_DECL_RE = re.compile(r"(?:\bwith|,)\s*([A-Za-z_]\w*)\s+as\s*\(", re.IGNORECASE)
+_JINJA_PROJECTION_RE = re.compile(r"\}\}[^\n]*?\bas\s+[\"`]?([A-Za-z_]\w*)", re.IGNORECASE)
+
+
+def _outer_selects(parsed: exp.Expr) -> list[exp.Select]:
+    """The SELECTs whose projections form the query's output (both sides of a UNION)."""
+    if isinstance(parsed, exp.Select):
+        return [parsed]
+    if isinstance(parsed, exp.SetOperation):
+        return [*_outer_selects(parsed.left), *_outer_selects(parsed.right)]
+    found = parsed.find(exp.Select)
+    return [found] if isinstance(found, exp.Select) else []
+
+
+def _wildcard_output_sources(parsed: exp.Expr, cte_selects: dict[str, exp.Select]) -> list[str]:
+    """External relations whose columns reach the model output only through ``SELECT *``.
+
+    Follows stars from the outer projection through local CTEs; a star over an external
+    relation means its columns are unknown at parse time.
+    """
+    memo: dict[str, list[str]] = {}
+
+    def roots(select: exp.Select, seen: frozenset[str]) -> list[str]:
+        # Only relations in this SELECT's own FROM/JOINs (not those inside its WITH clause).
+        sources = [select.args.get("from_") or select.args.get("from"), *(select.args.get("joins") or [])]
+        tables = [t for src in sources if src is not None for t in src.find_all(exp.Table) if t.name]
+        by_alias = {t.alias_or_name.lower(): t.name for t in tables}
+        out: list[str] = []
+        for proj in select.expressions:
+            if isinstance(proj, exp.Star):
+                targets = [t.name for t in tables]
+            elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+                qual = str(proj.table or "").lower()
+                targets = [by_alias.get(qual, qual)] if qual else []
+            else:
+                continue
+            for name in targets:
+                key = name.lower()
+                if key in cte_selects:
+                    if key in seen:
+                        continue
+                    if key not in memo:
+                        memo[key] = roots(cte_selects[key], seen | {key})
+                    out.extend(memo[key])
+                else:
+                    out.append(name)
+        return out
+
+    result: list[str] = []
+    for sel in _outer_selects(parsed):
+        result.extend(roots(sel, frozenset()))
+    return list(dict.fromkeys(result))
+
+
 def parse_sql_model_ast(
     model_id: str,
     model_name: str,
@@ -749,6 +803,40 @@ def parse_sql_model_ast(
     limit_invariants = _detect_nondeterministic_limit_invariants(parsed, model_name, pk)
     meta_out = dict(schema_meta or {})
     meta_out["ingest_mode"] = ingest_mode
+    if parsed is not None:
+        cte_selects: dict[str, exp.Select] = {}
+        for cte in parsed.find_all(exp.CTE):
+            sel = cte.this if isinstance(cte.this, exp.Select) else cte.this.find(exp.Select)
+            if cte.alias_or_name and isinstance(sel, exp.Select):
+                cte_selects[cte.alias_or_name.lower()] = sel
+        meta_out["wildcard_sources"] = _wildcard_output_sources(parsed, cte_selects)
+        # Relations named directly in SQL (not via ref()/source()); bound or reported at global bind.
+        accounted = (
+            {r.lower() for r in refs}
+            | {f"{a}__{b}".lower() for a, b in sources}
+            | {model_name.lower()}
+            | {c.alias_or_name.lower() for c in parsed.find_all(exp.CTE) if c.alias_or_name}
+            # CTEs whose body was Jinja do not always survive the fallback parse as exp.CTE.
+            | {m.lower() for m in _CTE_DECL_RE.findall(raw_sql)}
+        )
+        table_aliases = {str(t.alias).lower() for t in parsed.find_all(exp.Table) if t.alias}
+        physical: list[str] = []
+        for tbl in parsed.find_all(exp.Table):
+            leaf = str(tbl.name or "").strip()
+            if not leaf or leaf.lower() in cte_selects or leaf.lower() in accounted:
+                continue
+            # `FROM t, t.array_col` (implicit UNNEST) qualifies by a local alias, not a schema.
+            if str(tbl.db or "").lower() in accounted | table_aliases and not tbl.catalog:
+                continue
+            qualified = ".".join(p for p in (str(tbl.catalog or ""), str(tbl.db or ""), leaf) if p)
+            if qualified not in physical:
+                physical.append(qualified)
+        meta_out["physical_relations"] = physical
+    if ingest_mode == "opaque":
+        projected = {c.name.lower() for c in col_nodes}
+        meta_out["jinja_columns"] = [
+            a for a in dict.fromkeys(_JINJA_PROJECTION_RE.findall(raw_sql)) if a.lower() in projected
+        ]
     # A fallback render or wildcard can yield useful columns, but not a complete schema.
     selects = list(parsed.find_all(exp.Select)) if parsed is not None else []
     meta_out["schema_complete"] = bool(selects) and ingest_mode == "rendered" and all(
@@ -2636,7 +2724,8 @@ def _extract_workspace_impl(
                     qualified_name=f"{src_pkg}.{src_tbl}",
                     layer="source",
                     file_path=rel,
-                    metadata={"source_name": src_pkg},
+                    # Stub created at the reference site: no sources yml or manifest declared it.
+                    metadata={"source_name": src_pkg, "declared": False},
                 )
             edges.append(
                 DataEdge(
@@ -2646,10 +2735,15 @@ def _extract_workspace_impl(
                 )
             )
 
-        if not refs and not sources:
-            local_ctes = {
-                sn.name.lower() for sn in sub_nodes if sn.kind == "cte"
-            } | {canonical_name.lower()}
+        if refs or sources:
+            for qualified in m_node.metadata.get("physical_relations", []):
+                edges.append(DataEdge(source_id=f"physical_ref:{qualified}", target_id=model_id, kind="DEPENDS_ON"))
+        else:
+            local_ctes = (
+                {sn.name.lower() for sn in sub_nodes if sn.kind == "cte"}
+                | {canonical_name.lower()}
+                | {m.lower() for m in _CTE_DECL_RE.findall(m_node.sql_text)}
+            )
             try:
                 view_ast = sqlglot.parse_one(m_node.sql_text, read="snowflake")
                 seen_phys: set[str] = set()
@@ -2689,7 +2783,19 @@ def _extract_workspace_impl(
         if e.source_id.startswith("physical_ref:"):
             raw_ref = e.source_id.split(":", 1)[1]
             resolved_phys = name_lookup.get(raw_ref.lower()) or name_lookup.get(raw_ref.split(".")[-1].lower())
-            if not resolved_phys or resolved_phys == e.target_id:
+            if not resolved_phys:
+                # Record the dropped lineage edge so a slice can say where it stops.
+                target_node = nodes.get(e.target_id)
+                diagnostics.append(
+                    Diagnostic(
+                        code="UNRESOLVED_RELATION",
+                        file_path=target_node.file_path if target_node else "",
+                        node_id=e.target_id,
+                        message=raw_ref,
+                    )
+                )
+                continue
+            if resolved_phys == e.target_id:
                 continue
             filtered_edges.append(
                 DataEdge(

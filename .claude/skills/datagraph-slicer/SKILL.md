@@ -40,6 +40,7 @@ datagraph-slicer slice --db "$GRAPH" SV_FINANCE_IR.nrr fact_order_fulfillment_re
 2. **Use `<semantic_slice>` Instead of Dumping Full Schemas**:
    - Never dump an entire `DDL.csv` or read 20+ staging/intermediate `dbt` `.sql` files into context.
    - `<semantic_slice>` automatically computes foreign-key Steiner join bridges between target tables, extracts `<critical_invariant>` guards (such as `non_additive_ratio` and `NONDETERMINISTIC_LIMIT_TIE`), and includes `<sql_definition>` for target views/models.
+   - Read the slice's `<coverage>` block before trusting it as complete. `frontier` names models just past the slice (2 upstream hops, no downstream), `unresolved` lists `ref()`s, tables, undeclared sources, unrendered macros, and unbound columns with name-matched candidates (hints, not facts), `incomplete` flags Jinja placeholder columns (shown as `1`), `SELECT *` from upstream, and SQL too long to embed, `anchor_fallbacks` says when an anchor resolved to something other than what you asked, and `next` gives ready-to-run anchors. `--no-coverage` omits it.
 3. **Use `slice --purpose migration` + `validate` for Snowflake Semantic Views & Cortex YAML**:
    - Before writing `CREATE OR REPLACE SEMANTIC VIEW` DDL or Cortex Analyst YAML from legacy views or `dbt` marts, run:
      ```bash

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "datagraph-slicer"
-version = "0.4.1"
+version = "0.5.0"
 description = "Static data warehouse, dbt, and Snowflake Semantic View graph slicer: semantic slices, column-lineage RCA flow, blast-radius impact, task routing, and metric-drift deltas"
 readme = "README.md"
 license = "Apache-2.0"

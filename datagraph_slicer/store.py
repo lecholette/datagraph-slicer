@@ -26,7 +26,7 @@ from .ingestor import (
 )
 
 # Increment whenever extraction semantics change so unchanged source files are reindexed.
-EXTRACTION_VERSION = "6"
+EXTRACTION_VERSION = "8"
 
 
 def _git_env() -> dict[str, str]:

@@ -70,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--strict-anchors", action="store_true", help="Raise AmbiguousAnchorError when unqualified anchor matches multiple views/models")
     p_slice.add_argument("--outline", action="store_true", help="Structure-only slice (omit SQL bodies, CTE bodies, and sample rows)")
     p_slice.add_argument("--snapshot", action="store_true", help="Read indexed snapshot without freshness check")
+    p_slice.add_argument("--no-coverage", action="store_true", help="Omit the <coverage> block (frontier, unresolved refs, fallbacks, budget drops)")
     p_slice.add_argument("--root", default=None, help="Lazy target-seeded slice from local directory without upfront sync")
     p_slice.add_argument("--repo", default=None, help="Lazy target-seeded slice directly from GitHub repo (owner/name) via gh CLI")
     p_slice.add_argument("--ref", default=None, help="Git ref/commit SHA for --root or --repo (default: HEAD for --repo)")
@@ -217,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
                     strict_anchors=args.strict_anchors,
                     outline=args.outline,
                     dialect=args.dialect,
+                    no_coverage=args.no_coverage,
                 )
                 print(res["rendered"])
                 return 0
@@ -251,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
                     strict_anchors=args.strict_anchors,
                     outline=args.outline,
                     check_freshness=not args.snapshot,
+                    no_coverage=args.no_coverage,
                 )
             print(res["rendered"])
             return 0
